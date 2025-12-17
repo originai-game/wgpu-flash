@@ -42,6 +42,20 @@ Bottom level categories:
 
 ## Unreleased
 
+### Added/New Features
+
+#### General
+
+- Added the following members to `Limits`:
+  - `Limits::max_storage_buffers_in_vertex_stage`
+  - `Limits::max_storage_buffers_in_fragment_stage`
+  - `Limits::max_storage_textures_in_vertex_stage`
+  - `Limits::max_storage_textures_in_fragment_stage`
+
+  These match the limits that were added to WebGPU. Otherwise, they are not meaningfully distinct from `Limits::max_storage_{buffers,textures}_per_shader_stage`, because [compatibility mode](https://www.w3.org/TR/webgpu/#feature-level-string-compatibility) is not yet implemented (see [#8124](https://github.com/gfx-rs/wgpu/issues/8124)).
+
+  By @ErichDonGubler in [#8764](https://github.com/gfx-rs/wgpu/pull/8764)
+
 ## v30.0.2 (2026-11-12)
 
 ### Bug Fixes
