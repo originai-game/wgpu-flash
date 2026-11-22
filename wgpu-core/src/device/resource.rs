@@ -8,7 +8,6 @@ use alloc::{
 use core::{
     fmt,
     mem::{self, ManuallyDrop},
-    num::NonZeroU32,
     sync::atomic::{AtomicBool, Ordering},
 };
 use hal::ShouldBeNonZeroExt;
@@ -2419,10 +2418,6 @@ impl Device {
             device: self.clone(),
             label: desc.label.to_string(),
             tracking_data: TrackingData::new(self.tracker_indices.samplers.clone()),
-            comparison: desc.compare.is_some(),
-            filtering: desc.min_filter == wgt::FilterMode::Linear
-                || desc.mag_filter == wgt::FilterMode::Linear
-                || desc.mipmap_filter == wgt::MipmapFilterMode::Linear,
         };
 
         let sampler = Arc::new(sampler);
@@ -3075,69 +3070,24 @@ impl Device {
             }
         };
 
-        let (pub_usage, internal_use, range_limit) = match binding_ty {
-            wgt::BufferBindingType::Uniform => (
-                wgt::BufferUsages::UNIFORM,
-                wgt::BufferUses::UNIFORM,
-                self.limits.max_uniform_buffer_binding_size,
-            ),
-            wgt::BufferBindingType::Storage { read_only } => (
-                wgt::BufferUsages::STORAGE,
-                if read_only {
-                    wgt::BufferUses::STORAGE_READ_ONLY
-                } else {
-                    wgt::BufferUses::STORAGE_READ_WRITE
-                },
-                self.limits.max_storage_buffer_binding_size,
-            ),
+        let internal_use = match binding_ty {
+            wgt::BufferBindingType::Uniform => wgt::BufferUses::UNIFORM,
+            wgt::BufferBindingType::Storage { read_only: true } => {
+                wgt::BufferUses::STORAGE_READ_ONLY
+            }
+            wgt::BufferBindingType::Storage { read_only: false } => {
+                wgt::BufferUses::STORAGE_READ_WRITE
+            }
         };
-
-        let (align, align_limit_name) =
-            binding_model::buffer_binding_type_alignment(&self.limits, binding_ty);
-        if !bb.offset.is_multiple_of(align as u64) {
-            return Err(Error::UnalignedBufferOffset(
-                bb.offset,
-                align_limit_name,
-                align,
-            ));
-        }
 
         let buffer = &bb.buffer;
 
         used.buffers.insert_single(buffer.clone(), internal_use);
 
-        buffer.same_device(self)?;
-
-        buffer.check_usage(pub_usage)?;
-
-        let req_size = match bb.size.map(wgt::BufferSize::new) {
-            // Requested a non-zero size
-            Some(non_zero @ Some(_)) => non_zero,
-            // Requested size not specified
-            None => None,
-            // Requested zero size
-            Some(None) => return Err(CreateBindGroupError::BindingZeroSize(buffer.error_ident())),
-        };
+        let req_size = bb.size.and_then(wgt::BufferSize::new);
         let (bb, bind_size) = buffer.binding(bb.offset, req_size, snatch_guard)?;
 
-        if matches!(binding_ty, wgt::BufferBindingType::Storage { .. })
-            && bind_size % u64::from(wgt::STORAGE_BINDING_SIZE_ALIGNMENT) != 0
-        {
-            return Err(Error::UnalignedEffectiveBufferBindingSizeForStorage {
-                alignment: wgt::STORAGE_BINDING_SIZE_ALIGNMENT,
-                size: bind_size,
-            });
-        }
-
         let bind_end = bb.offset + bind_size;
-
-        if bind_size > range_limit {
-            return Err(Error::BufferRangeTooLarge {
-                binding,
-                given: bind_size,
-                limit: range_limit,
-            });
-        }
 
         // Record binding info for validating dynamic offsets
         if dynamic {
@@ -3150,75 +3100,21 @@ impl Device {
             });
         }
 
-        if let Some(non_zero) = min_size {
-            let min_size = non_zero.get();
-            if min_size > bind_size {
-                return Err(Error::BindingSizeTooSmall {
-                    buffer: buffer.error_ident(),
-                    actual: bind_size,
-                    min: min_size,
-                });
+        if min_size.is_none() {
+            if let Some(late_size) = wgt::BufferSize::new(bind_size) {
+                late_buffer_binding_sizes.insert(binding, late_size);
             }
-        } else {
-            let late_size = wgt::BufferSize::new(bind_size)
-                .ok_or_else(|| Error::BindingZeroSize(buffer.error_ident()))?;
-            late_buffer_binding_sizes.insert(binding, late_size);
         }
-
-        // This was checked against the device's alignment requirements above,
-        // which should always be a multiple of `COPY_BUFFER_ALIGNMENT`.
-        assert_eq!(bb.offset % wgt::COPY_BUFFER_ALIGNMENT, 0);
 
         Ok(bb)
     }
 
     fn create_sampler_binding<'a>(
-        &self,
         used: &mut BindGroupStates,
-        binding: u32,
-        decl: &wgt::BindGroupLayoutEntry,
         sampler: &'a Arc<Sampler>,
-    ) -> Result<&'a dyn hal::DynSampler, CreateBindGroupError> {
-        use crate::binding_model::CreateBindGroupError as Error;
-
+    ) -> &'a dyn hal::DynSampler {
         used.samplers.insert_single(sampler.clone());
-
-        sampler.same_device(self)?;
-
-        match decl.ty {
-            wgt::BindingType::Sampler(ty) => {
-                let (allowed_filtering, allowed_comparison) = match ty {
-                    wgt::SamplerBindingType::Filtering => (None, false),
-                    wgt::SamplerBindingType::NonFiltering => (Some(false), false),
-                    wgt::SamplerBindingType::Comparison => (None, true),
-                };
-                if let Some(allowed_filtering) = allowed_filtering {
-                    if allowed_filtering != sampler.filtering {
-                        return Err(Error::WrongSamplerFiltering {
-                            binding,
-                            layout_flt: allowed_filtering,
-                            sampler_flt: sampler.filtering,
-                        });
-                    }
-                }
-                if allowed_comparison != sampler.comparison {
-                    return Err(Error::WrongSamplerComparison {
-                        binding,
-                        layout_cmp: allowed_comparison,
-                        sampler_cmp: sampler.comparison,
-                    });
-                }
-            }
-            _ => {
-                return Err(Error::WrongBindingType {
-                    binding,
-                    actual: decl.ty,
-                    expected: "Sampler",
-                })
-            }
-        }
-
-        Ok(sampler.raw())
+        sampler.raw()
     }
 
     fn create_texture_binding<'a>(
@@ -3229,8 +3125,6 @@ impl Device {
         used: &mut BindGroupStates,
         snatch_guard: &'a SnatchGuard<'a>,
     ) -> Result<hal::TextureBinding<'a, dyn hal::DynTextureView>, CreateBindGroupError> {
-        view.same_device(self)?;
-
         let internal_use = self.texture_use_parameters(
             binding,
             decl,
@@ -3404,18 +3298,7 @@ impl Device {
         let layout = desc.layout;
 
         self.check_is_valid()?;
-        layout.same_device(self)?;
         layout.check_is_valid()?;
-
-        {
-            // Check that the number of entries in the descriptor matches
-            // the number of entries in the layout.
-            let actual = desc.entries.len();
-            let expected = layout.entries.len();
-            if actual != expected {
-                return Err(Error::BindingsNumMismatch { expected, actual });
-            }
-        }
 
         // TODO: arrayvec/smallvec, or re-use allocations
         // Record binding info for dynamic offset validation
@@ -3459,7 +3342,6 @@ impl Device {
                 }
                 Br::BufferArray(ref bindings_array) => {
                     let num_bindings = bindings_array.len();
-                    Self::check_array_binding(self.features, decl.count, num_bindings)?;
 
                     let res_index = hal_buffers.len();
                     for bb in bindings_array.iter() {
@@ -3477,7 +3359,7 @@ impl Device {
                     (res_index, num_bindings)
                 }
                 Br::Sampler(ref sampler) => {
-                    let sampler = self.create_sampler_binding(&mut used, binding, decl, sampler)?;
+                    let sampler = Self::create_sampler_binding(&mut used, sampler);
 
                     let res_index = hal_samplers.len();
                     hal_samplers.push(sampler);
@@ -3485,12 +3367,10 @@ impl Device {
                 }
                 Br::SamplerArray(ref samplers) => {
                     let num_bindings = samplers.len();
-                    Self::check_array_binding(self.features, decl.count, num_bindings)?;
 
                     let res_index = hal_samplers.len();
                     for sampler in samplers.iter() {
-                        let sampler =
-                            self.create_sampler_binding(&mut used, binding, decl, sampler)?;
+                        let sampler = Self::create_sampler_binding(&mut used, sampler);
 
                         hal_samplers.push(sampler);
                     }
@@ -3525,7 +3405,6 @@ impl Device {
                 },
                 Br::TextureViewArray(ref views) => {
                     let num_bindings = views.len();
-                    Self::check_array_binding(self.features, decl.count, num_bindings)?;
 
                     let res_index = hal_textures.len();
                     for view in views.iter() {
@@ -3554,7 +3433,6 @@ impl Device {
                     // creation time (mirroring other binding-array resource types). By the time we
                     // get here, `decl.count` has already been validated against device features.
                     let num_bindings = tlas_array.len();
-                    Self::check_array_binding(self.features, decl.count, num_bindings)?;
 
                     let res_index = hal_tlas_s.len();
                     for tlas in tlas_array.iter() {
@@ -3593,11 +3471,6 @@ impl Device {
         used.optimize();
 
         hal_entries.sort_by_key(|entry| entry.binding);
-        for (a, b) in hal_entries.iter().zip(hal_entries.iter().skip(1)) {
-            if a.binding == b.binding {
-                return Err(Error::DuplicateBinding(a.binding));
-            }
-        }
 
         dynamic_binding_info.sort_by_key(|i| i.binding_idx);
 
@@ -3638,197 +3511,27 @@ impl Device {
             late_buffer_binding_infos,
         };
 
-        let bind_group = Arc::new(bind_group);
-
-        let weak_ref = Arc::downgrade(&bind_group);
-        for texture in bind_group.used.views.used_textures() {
-            let mut bind_groups = texture.bind_groups.lock();
-            bind_groups.push(weak_ref.clone());
-        }
-        for buffer in bind_group.used.buffers.used_resources() {
-            let mut bind_groups = buffer.bind_groups.lock();
-            bind_groups.push(weak_ref.clone());
-        }
-
-        Ok(bind_group)
-    }
-
-    fn check_array_binding(
-        features: wgt::Features,
-        count: Option<NonZeroU32>,
-        num_bindings: usize,
-    ) -> Result<(), CreateBindGroupError> {
-        use super::binding_model::CreateBindGroupError as Error;
-
-        if let Some(count) = count {
-            let count = count.get() as usize;
-            if count < num_bindings {
-                return Err(Error::BindingArrayPartialLengthMismatch {
-                    actual: num_bindings,
-                    expected: count,
-                });
-            }
-            if count != num_bindings
-                && !features.contains(wgt::Features::PARTIALLY_BOUND_BINDING_ARRAY)
-            {
-                return Err(Error::BindingArrayLengthMismatch {
-                    actual: num_bindings,
-                    expected: count,
-                });
-            }
-            if num_bindings == 0 {
-                return Err(Error::BindingArrayZeroLength);
-            }
-        } else {
-            return Err(Error::SingleBindingExpected);
-        };
-
-        Ok(())
+        Ok(Arc::new(bind_group))
     }
 
     fn texture_use_parameters(
         &self,
         binding: u32,
         decl: &wgt::BindGroupLayoutEntry,
-        view: &TextureView,
+        _view: &TextureView,
         expected: &'static str,
     ) -> Result<wgt::TextureUses, CreateBindGroupError> {
-        use crate::binding_model::CreateBindGroupError as Error;
-        if view
-            .desc
-            .aspects()
-            .contains(hal::FormatAspects::DEPTH | hal::FormatAspects::STENCIL)
-        {
-            return Err(Error::DepthStencilAspect);
-        }
         match decl.ty {
-            wgt::BindingType::Texture {
-                sample_type,
-                view_dimension,
-                multisampled,
-            } => {
-                use wgt::TextureSampleType as Tst;
-                if multisampled != (view.samples != 1) {
-                    return Err(Error::InvalidTextureMultisample {
-                        binding,
-                        layout_multisampled: multisampled,
-                        view_samples: view.samples,
-                    });
-                }
-                let compat_sample_type = view
-                    .desc
-                    .format
-                    .sample_type(Some(view.desc.range.aspect), Some(self.features))
-                    .unwrap();
-                match (sample_type, compat_sample_type) {
-                    (Tst::Uint, Tst::Uint) |
-                        (Tst::Sint, Tst::Sint) |
-                        (Tst::Depth, Tst::Depth) |
-                        // if we expect non-filterable, accept anything float
-                        (Tst::Float { filterable: false }, Tst::Float { .. }) |
-                        // if we expect filterable, require it
-                        (Tst::Float { filterable: true }, Tst::Float { filterable: true }) |
-                        // if we expect non-filterable, also accept depth
-                        (Tst::Float { filterable: false }, Tst::Depth) => {}
-                    // if we expect filterable, also accept Float that is defined as
-                    // unfilterable if filterable feature is explicitly enabled (only hit
-                    // if wgt::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES is
-                    // enabled)
-                    (Tst::Float { filterable: true }, Tst::Float { .. })
-                        if view.format_features.flags
-                            .contains(wgt::TextureFormatFeatureFlags::FILTERABLE) => {}
-                    _ => {
-                        return Err(Error::InvalidTextureSampleType {
-                            binding,
-                            layout_sample_type: sample_type,
-                            view_format: view.desc.format,
-                            view_sample_type: compat_sample_type,
-                        })
-                    }
-                }
-                if view_dimension != view.desc.dimension {
-                    return Err(Error::InvalidTextureDimension {
-                        binding,
-                        layout_dimension: view_dimension,
-                        view_dimension: view.desc.dimension,
-                    });
-                }
-                view.check_usage(wgt::TextureUsages::TEXTURE_BINDING)?;
+            wgt::BindingType::Texture { .. } | wgt::BindingType::ExternalTexture => {
                 Ok(wgt::TextureUses::RESOURCE)
             }
-            wgt::BindingType::StorageTexture {
-                access,
-                format,
-                view_dimension,
-            } => {
-                if format != view.desc.format {
-                    return Err(Error::InvalidStorageTextureFormat {
-                        binding,
-                        layout_format: format,
-                        view_format: view.desc.format,
-                    });
-                }
-                if view_dimension != view.desc.dimension {
-                    return Err(Error::InvalidTextureDimension {
-                        binding,
-                        layout_dimension: view_dimension,
-                        view_dimension: view.desc.dimension,
-                    });
-                }
-
-                let mip_level_count = view.selector.mips.end - view.selector.mips.start;
-                if mip_level_count != 1 {
-                    return Err(Error::InvalidStorageTextureMipLevelCount {
-                        binding,
-                        mip_level_count,
-                    });
-                }
-
-                view.check_usage(wgt::TextureUsages::STORAGE_BINDING)?;
-
-                Ok(match access {
-                    wgt::StorageTextureAccess::ReadOnly => wgt::TextureUses::STORAGE_READ_ONLY,
-                    wgt::StorageTextureAccess::WriteOnly => wgt::TextureUses::STORAGE_WRITE_ONLY,
-                    wgt::StorageTextureAccess::ReadWrite => wgt::TextureUses::STORAGE_READ_WRITE,
-                    wgt::StorageTextureAccess::Atomic => wgt::TextureUses::STORAGE_ATOMIC,
-                })
-            }
-            wgt::BindingType::ExternalTexture => {
-                if view.desc.dimension != TextureViewDimension::D2 {
-                    return Err(Error::InvalidTextureDimension {
-                        binding,
-                        layout_dimension: TextureViewDimension::D2,
-                        view_dimension: view.desc.dimension,
-                    });
-                }
-                let mip_level_count = view.selector.mips.end - view.selector.mips.start;
-                if mip_level_count != 1 {
-                    return Err(Error::InvalidExternalTextureMipLevelCount {
-                        binding,
-                        mip_level_count,
-                    });
-                }
-                if view.desc.format != TextureFormat::Rgba8Unorm
-                    && view.desc.format != TextureFormat::Bgra8Unorm
-                    && view.desc.format != TextureFormat::Rgba16Float
-                {
-                    return Err(Error::InvalidExternalTextureFormat {
-                        binding,
-                        format: view.desc.format,
-                    });
-                }
-                if view.samples != 1 {
-                    return Err(Error::InvalidTextureMultisample {
-                        binding,
-                        layout_multisampled: false,
-                        view_samples: view.samples,
-                    });
-                }
-
-                view.check_usage(wgt::TextureUsages::TEXTURE_BINDING)?;
-                Ok(wgt::TextureUses::RESOURCE)
-            }
-            _ => Err(Error::WrongBindingType {
+            wgt::BindingType::StorageTexture { access, .. } => Ok(match access {
+                wgt::StorageTextureAccess::ReadOnly => wgt::TextureUses::STORAGE_READ_ONLY,
+                wgt::StorageTextureAccess::WriteOnly => wgt::TextureUses::STORAGE_WRITE_ONLY,
+                wgt::StorageTextureAccess::ReadWrite => wgt::TextureUses::STORAGE_READ_WRITE,
+                wgt::StorageTextureAccess::Atomic => wgt::TextureUses::STORAGE_ATOMIC,
+            }),
+            _ => Err(CreateBindGroupError::WrongBindingType {
                 binding,
                 actual: decl.ty,
                 expected,

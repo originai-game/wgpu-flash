@@ -71,7 +71,7 @@ impl Queue {
             }
         };
 
-        let mut pending_writes = PendingWrites::new(pending_encoder, instance_flags);
+        let mut pending_writes = PendingWrites::new(pending_encoder, instance_flags, &device);
 
         let zero_buffer = device.zero_buffer.as_ref();
         pending_writes.activate();
@@ -343,12 +343,14 @@ pub(crate) struct PendingWrites {
     dst_textures: FastHashMap<TrackerIndex, Arc<Texture>>,
     copied_blas_s: FastHashMap<TrackerIndex, Arc<Blas>>,
     instance_flags: wgt::InstanceFlags,
+    pub(crate) ring: super::staging::StagingRing,
 }
 
 impl PendingWrites {
     pub fn new(
         command_encoder: Box<dyn hal::DynCommandEncoder>,
         instance_flags: wgt::InstanceFlags,
+        device: &Arc<Device>,
     ) -> Self {
         Self {
             command_encoder,
@@ -358,6 +360,7 @@ impl PendingWrites {
             dst_textures: FastHashMap::default(),
             copied_blas_s: FastHashMap::default(),
             instance_flags,
+            ring: super::staging::StagingRing::new(device),
         }
     }
 
@@ -618,9 +621,47 @@ impl Queue {
             return Ok(());
         };
 
-        // Platform validation requires that the staging buffer always be
-        // freed, even if an error occurs. All paths from here must call
-        // `device.pending_writes.consume`.
+        {
+            let snatch_guard = self.device.snatchable_lock.read();
+            let mut pending_writes = self.pending_writes.lock();
+            let pw = &mut *pending_writes;
+            if let Some(staged) = pw.ring.alloc(data_size.get(), wgt::COPY_BUFFER_ALIGNMENT)? {
+                profiling::scope!("copy");
+                // SAFETY: `alloc` reserved `data_size` bytes at `staged.ptr`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), staged.ptr.as_ptr(), data.len())
+                };
+                pw.ring.flush(staged.offset, data_size.get());
+                let dst_raw = buffer.try_raw(&snatch_guard)?;
+                let transition = self
+                    .device
+                    .trackers
+                    .lock()
+                    .buffers
+                    .set_single(&buffer, wgt::BufferUses::COPY_DST);
+                let barriers = transition
+                    .map(|pending| pending.into_hal(&buffer, &snatch_guard))
+                    .into_iter()
+                    .collect::<SmallVec<[_; 1]>>();
+                pw.activate();
+                let encoder = pw.command_encoder.as_mut();
+                unsafe {
+                    encoder.transition_buffers(&barriers);
+                    encoder.copy_buffer_to_buffer(
+                        pw.ring.raw(),
+                        dst_raw,
+                        &[hal::BufferCopy {
+                            src_offset: staged.offset,
+                            dst_offset: buffer_offset,
+                            size: data_size,
+                        }],
+                    );
+                }
+                pw.insert_buffer(&buffer);
+                return Ok(());
+            }
+        }
+
         let mut staging_buffer = StagingBuffer::new(&self.device, data_size)?;
 
         let staging_buffer = {
@@ -874,9 +915,6 @@ impl Queue {
             return Ok(());
         }
 
-        let mut pending_writes = self.pending_writes.lock();
-        let encoder = pending_writes.activate();
-
         let (block_width, block_height) = dst.desc.format.block_dimensions();
         let width_in_blocks = size.width / block_width;
         let height_in_blocks = size.height / block_height;
@@ -898,48 +936,76 @@ impl Queue {
         assert!(u32::MAX - bytes_in_last_row >= bytes_per_row_alignment);
         let stage_bytes_per_row = wgt::math::align_to(bytes_in_last_row, bytes_per_row_alignment);
 
-        // Platform validation requires that the staging buffer always be
-        // freed, even if an error occurs. All paths from here must call
-        // `device.pending_writes.consume`.
-        let staging_buffer = if stage_bytes_per_row == bytes_per_row {
-            profiling::scope!("copy aligned");
-            // Fast path if the data is already being aligned optimally.
-            let stage_size = wgt::BufferSize::new(required_bytes_in_copy).unwrap();
-            let mut staging_buffer = StagingBuffer::new(&self.device, stage_size)?;
-            staging_buffer.write(&data[data_layout.offset as usize..]);
-            staging_buffer
+        let aligned = stage_bytes_per_row == bytes_per_row;
+        let stage_size = if aligned {
+            required_bytes_in_copy
         } else {
-            profiling::scope!("copy chunked");
-            // Copy row by row into the optimal alignment.
             let block_rows_in_copy = u64::from(size.depth_or_array_layers - 1)
                 * u64::from(rows_per_image)
                 + u64::from(height_in_blocks);
-            // The copy size was validated against the source buffer, however,
-            // `stage_bytes_per_row` can differ, so let's be paranoid.
-            let stage_size = u64::from(stage_bytes_per_row)
+            u64::from(stage_bytes_per_row)
                 .checked_mul(block_rows_in_copy)
-                .and_then(wgt::BufferSize::new)
-                .unwrap();
-            let mut staging_buffer = StagingBuffer::new(&self.device, stage_size)?;
+                .unwrap()
+        };
+        let stage_size = wgt::BufferSize::new(stage_size).unwrap();
+
+        let mut pending_writes = self.pending_writes.lock();
+        let pw = &mut *pending_writes;
+
+        // Stage in the ring when it takes the write, else in a buffer of its own.
+        let offset_align = get_lowest_common_denom(
+            self.device.alignments.buffer_copy_offset.get() as u32,
+            get_lowest_common_denom(block_size, wgt::COPY_BUFFER_ALIGNMENT as u32),
+        );
+        let staged = pw.ring.alloc(stage_size.get(), u64::from(offset_align))?;
+        let mut own = match staged {
+            Some(_) => None,
+            None => Some(StagingBuffer::new(&self.device, stage_size)?),
+        };
+        let (stage_ptr, stage_offset) = match (&staged, &own) {
+            (Some(st), _) => (st.ptr, st.offset),
+            (None, Some(sb)) => (unsafe { sb.ptr() }, 0),
+            (None, None) => unreachable!(),
+        };
+
+        if aligned {
+            profiling::scope!("copy aligned");
+            let src = &data[data_layout.offset as usize..];
+            assert!(src.len() as u64 >= stage_size.get());
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    stage_ptr.as_ptr(),
+                    stage_size.get() as usize,
+                )
+            };
+        } else {
+            profiling::scope!("copy chunked");
             for layer in 0..u64::from(size.depth_or_array_layers) {
                 let rows_offset = layer * u64::from(rows_per_image);
                 for row in rows_offset..rows_offset + u64::from(height_in_blocks) {
-                    let src_offset = data_layout.offset + row * u64::from(bytes_per_row);
-                    let dst_offset = row * u64::from(stage_bytes_per_row);
+                    let src_offset = (data_layout.offset + row * u64::from(bytes_per_row)) as usize;
+                    let dst_offset = (row * u64::from(stage_bytes_per_row)) as usize;
+                    let len = bytes_in_last_row as usize;
+                    let src = &data[src_offset..src_offset + len];
                     unsafe {
-                        staging_buffer.write_with_offset(
-                            data,
-                            src_offset as isize,
-                            dst_offset as isize,
-                            bytes_in_last_row as usize,
+                        core::ptr::copy_nonoverlapping(
+                            src.as_ptr(),
+                            stage_ptr.as_ptr().add(dst_offset),
+                            len,
                         )
-                    }
+                    };
                 }
             }
-            staging_buffer
-        };
+        }
 
-        let staging_buffer = staging_buffer.flush();
+        let flushed = match own.take() {
+            Some(sb) => Some(sb.flush()),
+            None => {
+                pw.ring.flush(stage_offset, stage_size.get());
+                None
+            }
+        };
 
         let regions = (0..array_layer_count)
             .map(|array_layer_offset| {
@@ -947,9 +1013,10 @@ impl Queue {
                 texture_base.array_layer += array_layer_offset;
                 hal::BufferTextureCopy {
                     buffer_layout: wgt::TexelCopyBufferLayout {
-                        offset: array_layer_offset as u64
-                            * rows_per_image as u64
-                            * stage_bytes_per_row as u64,
+                        offset: stage_offset
+                            + array_layer_offset as u64
+                                * rows_per_image as u64
+                                * stage_bytes_per_row as u64,
                         bytes_per_row: Some(stage_bytes_per_row),
                         rows_per_image: Some(rows_per_image),
                     },
@@ -957,35 +1024,43 @@ impl Queue {
                     size: hal_copy_size,
                 }
             })
-            .collect::<Vec<_>>();
+            .collect::<SmallVec<[_; 1]>>();
 
         {
-            let buffer_barrier = hal::BufferBarrier {
-                buffer: staging_buffer.raw(),
-                usage: hal::StateTransition {
-                    from: wgt::BufferUses::MAP_WRITE,
-                    to: wgt::BufferUses::COPY_SRC,
-                },
-            };
-
-            let mut trackers = self.device.trackers.lock();
-            let transition =
+            let texture_barriers = {
+                let mut trackers = self.device.trackers.lock();
                 trackers
                     .textures
-                    .set_single(&dst, selector, wgt::TextureUses::COPY_DST);
-            let texture_barriers = transition
-                .map(|pending| pending.into_hal(dst_raw))
-                .collect::<Vec<_>>();
+                    .set_single(&dst, selector, wgt::TextureUses::COPY_DST)
+                    .map(|pending| pending.into_hal(dst_raw))
+                    .collect::<SmallVec<[_; 1]>>()
+            };
 
+            pw.activate();
+            let encoder = pw.command_encoder.as_mut();
+            let src_raw = match &flushed {
+                Some(sb) => sb.raw(),
+                None => pw.ring.raw(),
+            };
             unsafe {
                 encoder.transition_textures(&texture_barriers);
-                encoder.transition_buffers(&[buffer_barrier]);
-                encoder.copy_buffer_to_texture(staging_buffer.raw(), dst_raw, &regions);
+                if flushed.is_some() {
+                    encoder.transition_buffers(&[hal::BufferBarrier {
+                        buffer: src_raw,
+                        usage: hal::StateTransition {
+                            from: wgt::BufferUses::MAP_WRITE,
+                            to: wgt::BufferUses::COPY_SRC,
+                        },
+                    }]);
+                }
+                encoder.copy_buffer_to_texture(src_raw, dst_raw, &regions);
             }
         }
 
-        pending_writes.consume(staging_buffer);
-        pending_writes.insert_texture(&dst);
+        if let Some(sb) = flushed {
+            pw.consume(sb);
+        }
+        pw.insert_texture(&dst);
 
         Ok(())
     }
@@ -1520,6 +1595,7 @@ impl Queue {
             };
         }
 
+        pending_writes.ring.submitted(submit_index);
         match pending_writes.pre_submit(&self.device.command_allocator, &self.device, self) {
             Ok(Some(pending_execution)) => {
                 executions.insert(0, pending_execution);

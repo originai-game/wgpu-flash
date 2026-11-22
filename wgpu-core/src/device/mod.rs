@@ -2,7 +2,6 @@ use alloc::{boxed::Box, string::String, vec::Vec};
 use core::{fmt, num::NonZeroU32};
 
 use crate::{
-    binding_model,
     ray_tracing::BlasCompactReadyPendingClosure,
     resource::{
         Buffer, BufferAccessError, BufferAccessResult, BufferMapOperation, Labeled,
@@ -26,6 +25,7 @@ mod life;
 pub mod queue;
 pub mod ray_tracing;
 pub mod resource;
+mod staging;
 mod surface_config;
 #[cfg(any(feature = "trace", feature = "replay"))]
 pub mod trace;
