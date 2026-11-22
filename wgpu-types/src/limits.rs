@@ -612,6 +612,50 @@ impl Limits {
         }
     }
 
+    /// The [compatibility mode defaults] of WebGPU: the limits every adapter requested with
+    /// [`FeatureLevel::Compatibility`](crate::FeatureLevel::Compatibility) supports.
+    ///
+    /// A device without [`Features::CORE_FEATURES_AND_LIMITS`](crate::Features::CORE_FEATURES_AND_LIMITS)
+    /// may report these limits; request no more than these (or the adapter's limits) on one.
+    ///
+    /// Those limits are as follows (the others are the [`Limits::defaults`]):
+    /// ```rust
+    /// # use wgpu_types::Limits;
+    /// assert_eq!(Limits::compatibility_defaults(), Limits {
+    ///     max_texture_dimension_1d: 4096,
+    ///     max_texture_dimension_2d: 4096,
+    ///     max_storage_buffers_in_vertex_stage: 0,
+    ///     max_storage_buffers_in_fragment_stage: 4,
+    ///     max_storage_textures_in_vertex_stage: 0,
+    ///     max_uniform_buffer_binding_size: 16 << 10, // (16 KiB)
+    ///     max_inter_stage_shader_variables: 15,
+    ///     max_color_attachments: 4,
+    ///     max_compute_invocations_per_workgroup: 128,
+    ///     max_compute_workgroup_size_x: 128,
+    ///     max_compute_workgroup_size_y: 128,
+    ///     ..Limits::defaults()
+    /// });
+    /// ```
+    ///
+    /// [compatibility mode defaults]: https://gpuweb.github.io/gpuweb/#limit-compatibility-mode-default
+    #[must_use]
+    pub const fn compatibility_defaults() -> Self {
+        Self {
+            max_texture_dimension_1d: 4096,
+            max_texture_dimension_2d: 4096,
+            max_storage_buffers_in_vertex_stage: 0,
+            max_storage_buffers_in_fragment_stage: 4,
+            max_storage_textures_in_vertex_stage: 0,
+            max_uniform_buffer_binding_size: 16 << 10, // (16 KiB)
+            max_inter_stage_shader_variables: 15,
+            max_color_attachments: 4,
+            max_compute_invocations_per_workgroup: 128,
+            max_compute_workgroup_size_x: 128,
+            max_compute_workgroup_size_y: 128,
+            ..Self::defaults()
+        }
+    }
+
     /// These default limits are guaranteed to be compatible with GLES-3.0 and WebGL2
     ///
     /// Those limits are as follows (different from `downlevel_defaults` are marked with +,

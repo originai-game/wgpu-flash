@@ -9,14 +9,20 @@ use crate::{link_to_wgc_docs, link_to_wgpu_docs, Backend, Backends, ConstDefault
 use serde::{Deserialize, Serialize};
 
 #[cfg(doc)]
-use crate::{Features, TextureUsages};
+use crate::{Features, Limits, TextureUsages};
 
 /// A set of requested capabilities when choosing a physical adapter.
 ///
 /// Corresponds to the defined values of [WebGPU feature level string](
 /// https://gpuweb.github.io/gpuweb/#feature-level-string).
 ///
-/// `wgpu` does not support compatibility-level adapters per se.
+/// Only the WebGPU backend honors [`FeatureLevel::Compatibility`]: the browser may then return
+/// a compatibility-defaulting adapter, which may lack [`Features::CORE_FEATURES_AND_LIMITS`].
+/// Devices get that feature whenever their adapter has it, so a device is in compatibility mode
+/// exactly when its adapter lacks it. The `wgpu-core` backends ignore this option, which the
+/// specification allows; each adapter reports `CORE_FEATURES_AND_LIMITS` according to its own
+/// capabilities.
+#[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, ConstDefault!)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
@@ -37,6 +43,15 @@ pub enum FeatureLevel {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct RequestAdapterOptions<S> {
+    /// The [feature level] the adapter must support at least. Defaults to
+    /// [`FeatureLevel::Core`].
+    ///
+    /// With [`FeatureLevel::Compatibility`], check
+    /// [`Features::CORE_FEATURES_AND_LIMITS`] on the adapter: without it, request limits no
+    /// higher than [`Limits::compatibility_defaults`] or the adapter's own limits.
+    ///
+    /// [feature level]: https://gpuweb.github.io/gpuweb/#feature-level-string
+    pub feature_level: FeatureLevel,
     /// Power preference for the adapter.
     pub power_preference: PowerPreference,
     /// Indicates that only a fallback adapter can be returned. This is generally a "software"
@@ -61,6 +76,7 @@ pub struct RequestAdapterOptions<S> {
 impl<S> Default for RequestAdapterOptions<S> {
     fn default() -> Self {
         Self {
+            feature_level: FeatureLevel::Core,
             power_preference: PowerPreference::default(),
             force_fallback_adapter: false,
             compatible_surface: None,

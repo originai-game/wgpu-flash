@@ -426,6 +426,7 @@ impl Instance {
 
         self.request_adapters(
             &wgt::RequestAdapterOptions {
+                feature_level: wgt::FeatureLevel::Core,
                 power_preference: PowerPreference::None,
                 force_fallback_adapter: false,
                 compatible_surface: None,

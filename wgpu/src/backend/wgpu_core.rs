@@ -842,6 +842,7 @@ impl dispatch::InstanceInterface for ContextWgpuCore {
     ) -> Pin<Box<dyn dispatch::RequestAdapterFuture>> {
         let adapter = self.0.request_adapter(
             &wgt::RequestAdapterOptions {
+                feature_level: options.feature_level,
                 power_preference: options.power_preference,
                 force_fallback_adapter: options.force_fallback_adapter,
                 compatible_surface: options

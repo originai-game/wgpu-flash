@@ -22,6 +22,7 @@ impl Global {
     ) -> Result<AdapterId, wgt::RequestAdapterError> {
         let mut hub = self.hub.borrow_mut();
         let desc = wgt::RequestAdapterOptions {
+            feature_level: wgt::FeatureLevel::Core,
             power_preference: desc.power_preference,
             force_fallback_adapter: desc.force_fallback_adapter,
             compatible_surface: None,
