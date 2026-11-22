@@ -820,6 +820,8 @@ pub struct Texture {
     format: wgt::TextureFormat,
     copy_size: crate::CopyExtent,
     identity: ResourceIdentity<vk::Image>,
+    /// Created with a storage usage: see [`conv::derive_image_layout`].
+    storage: bool,
 
     // The `drop_guard` field must be the last field of this struct so it is dropped last.
     // Do not add new fields after it.
@@ -856,6 +858,8 @@ pub struct TextureView {
     dimension: wgt::TextureViewDimension,
     texture_identity: ResourceIdentity<vk::Image>,
     view_identity: ResourceIdentity<vk::ImageView>,
+    /// Its texture's [`Texture::storage`].
+    storage: bool,
 }
 
 impl crate::DynTextureView for TextureView {}

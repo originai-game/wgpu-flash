@@ -213,7 +213,7 @@ impl crate::Attachment<'_, super::TextureView> {
     pub(super) fn make_attachment_key(&self, ops: crate::AttachmentOps) -> super::AttachmentKey {
         super::AttachmentKey {
             format: self.view.raw_format,
-            layout: derive_image_layout(self.usage, self.view.format),
+            layout: derive_image_layout(self.usage, self.view.format, self.view.storage),
             ops,
         }
     }
@@ -237,14 +237,32 @@ impl crate::ColorAttachment<'_, super::TextureView> {
     }
 }
 
-pub fn derive_image_layout(usage: wgt::TextureUses, format: wgt::TextureFormat) -> vk::ImageLayout {
+/// Usages a texture with a storage binding can have.
+pub const STORAGE_USES: wgt::TextureUses = wgt::TextureUses::STORAGE_READ_ONLY
+    .union(wgt::TextureUses::STORAGE_WRITE_ONLY)
+    .union(wgt::TextureUses::STORAGE_READ_WRITE)
+    .union(wgt::TextureUses::STORAGE_ATOMIC);
+
+/// The layout of an image in `usage`.
+///
+/// A `storage` texture (one created with a storage usage) is sampled in
+/// `GENERAL`: in one pass it may be both sampled and read as storage, which
+/// puts it in `GENERAL`, and its sampled descriptors, written when the bind
+/// group was made, have to name the layout it is in.
+pub fn derive_image_layout(
+    usage: wgt::TextureUses,
+    format: wgt::TextureFormat,
+    storage: bool,
+) -> vk::ImageLayout {
     // Note: depth textures are always sampled with RODS layout
     let is_color = !format.is_depth_stencil_format();
     match usage {
         wgt::TextureUses::UNINITIALIZED => vk::ImageLayout::UNDEFINED,
         wgt::TextureUses::COPY_SRC => vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
         wgt::TextureUses::COPY_DST => vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        wgt::TextureUses::RESOURCE if is_color => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        wgt::TextureUses::RESOURCE if is_color && !storage => {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        }
         wgt::TextureUses::COLOR_TARGET => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         wgt::TextureUses::DEPTH_STENCIL_WRITE => vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         _ => {

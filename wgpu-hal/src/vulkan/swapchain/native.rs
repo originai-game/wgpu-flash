@@ -540,6 +540,10 @@ impl Swapchain for NativeSwapchain {
                     depth: 1,
                 },
                 identity,
+                storage: self
+                    .config
+                    .usage
+                    .intersects(conv::STORAGE_USES),
             },
             metadata: Box::new(NativeSurfaceTextureMetadata {
                 acquire_semaphores: acquire_semaphore_arc,

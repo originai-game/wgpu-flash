@@ -314,6 +314,7 @@ impl super::Device {
             format: desc.format,
             copy_size: desc.copy_extent(),
             identity,
+            storage: desc.usage.intersects(conv::STORAGE_USES),
         }
     }
 
@@ -1299,6 +1300,7 @@ impl crate::Device for super::Device {
             dimension: desc.dimension,
             texture_identity: texture.identity,
             view_identity: identity,
+            storage: texture.storage,
         })
     }
     unsafe fn destroy_texture_view(&self, view: super::TextureView) {
@@ -1765,8 +1767,11 @@ impl crate::Device for super::Device {
                     (image_infos, local_image_infos) =
                         image_infos.extend(desc.textures[start as usize..end as usize].iter().map(
                             |binding| {
-                                let layout =
-                                    conv::derive_image_layout(binding.usage, binding.view.format);
+                                let layout = conv::derive_image_layout(
+                                    binding.usage,
+                                    binding.view.format,
+                                    binding.view.storage,
+                                );
                                 vk::DescriptorImageInfo::default()
                                     .image_view(binding.view.raw)
                                     .image_layout(layout)
