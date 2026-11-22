@@ -58,6 +58,13 @@ Bottom level categories:
 - Added `wgt::Features::CORE_FEATURES_AND_LIMITS`, which is reported only when the adapter supports WebGPU default limits and its downlevel capabilities are WebGPU-compliant. By @sagudev in [#10293](https://github.com/gfx-rs/wgpu/pull/10293).
 - Added `RequestAdapterOptions::feature_level`, WebGPU's `featureLevel`, and `Limits::compatibility_defaults()`, WebGPU's compatibility mode default limits. Only the WebGPU backend honors `FeatureLevel::Compatibility`; the `wgpu-core` backends ignore it, as the specification allows. `RequestAdapterOptions` literals need `feature_level: FeatureLevel::Core` or `..Default::default()` to keep the old behavior. Not yet upstream; towards [#8124](https://github.com/gfx-rs/wgpu/issues/8124).
 
+#### WebGPU
+
+- Support WebGPU compatibility mode. Not yet upstream; towards [#8124](https://github.com/gfx-rs/wgpu/issues/8124).
+  - `RequestAdapterOptions::feature_level` is passed to `requestAdapter` as `featureLevel`, so the browser may return a compatibility-defaulting adapter.
+  - `request_device` always requests `core-features-and-limits` when the adapter supports it, as `wgpu-core` does (compare [#11049](https://github.com/gfx-rs/wgpu/pull/11049)). A device is thus in compatibility mode exactly when its adapter lacks `Features::CORE_FEATURES_AND_LIMITS`.
+  - On such an adapter, `get_downlevel_capabilities()` no longer claims full compliance: it clears the flags for the restrictions compatibility mode adds, and derives `VERTEX_STORAGE`, `FRAGMENT_STORAGE` and `FRAGMENT_WRITABLE_STORAGE` from the per-stage storage limits. `get_texture_format_features()` drops `bgra8unorm-srgb`, multisampling of integer, `rgba16float` and `r32float` formats, and storage binding of `rg32*` formats.
+
 ## v30.0.2 (2026-11-12)
 
 ### Bug Fixes
