@@ -60,6 +60,8 @@ Bottom level categories:
 
 - Added `TextureDescriptor::texture_binding_view_dimension`, WebGPU's `textureBindingViewDimension`. Only the WebGPU backend uses it; the `wgpu-core` backends ignore it. `TextureDescriptor` literals need `texture_binding_view_dimension: None` to keep the old behavior. Narrow subset of [#8014](https://github.com/gfx-rs/wgpu/pull/8014).
 
+- Added `Device::create_render_pipeline_async` and `Device::create_compute_pipeline_async`. On the WebGPU backend they call `createRenderPipelineAsync()`/`createComputePipelineAsync()`, which let the browser compile the pipeline off the GPU process' main thread. On every backend, validation and internal failures are reported through the returned future instead of the error scope. On native backends the pipeline is still created synchronously and the returned future is already resolved. Resolves [#3794](https://github.com/gfx-rs/wgpu/issues/3794). By @abdymazhit in [#10438](https://github.com/gfx-rs/wgpu/pull/10438) (open; ported onto v30 after @maxcelar's backport). **Breaking for custom backends**: `DeviceInterface` has the two new methods.
+
 #### WebGPU
 
 - Support WebGPU compatibility mode. Not yet upstream; towards [#8124](https://github.com/gfx-rs/wgpu/issues/8124).
