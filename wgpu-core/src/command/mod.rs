@@ -98,7 +98,7 @@ use crate::resource::{
     DestroyedResourceError, Fallible, InvalidOrDestroyedResourceError, InvalidResourceError,
     Labeled, ParentDevice as _, QuerySet,
 };
-use crate::track::{DeviceTracker, ResourceUsageCompatibilityError, Tracker, UsageScope};
+use crate::track::{ResourceUsageCompatibilityError, Tracker, UsageScope};
 use crate::{api_log, global::Global, id, resource_log, Label};
 use crate::{hal_label, LabelHelpers};
 
@@ -691,26 +691,6 @@ impl InnerCommandEncoder {
         self.close_and_insert_at(self.list.len() - 1)
     }
 
-    /// Finish the current command buffer and insert it at the beginning
-    /// of [`self.list`][l].
-    ///
-    /// On return, the underlying hal encoder is closed.
-    ///
-    /// # Panics
-    ///
-    /// - If the encoder is not open.
-    ///
-    /// # Warning
-    ///
-    /// All existing [`DeferredQuerySetResolve::insertion_point`] values
-    /// will be invalidated.
-    ///
-    /// [l]: InnerCommandEncoder::list
-    /// [`DeferredQuerySetResolve::insertion_point`]: query::DeferredQuerySetResolve::insertion_point
-    pub(crate) fn close_and_push_front(&mut self) -> Result<(), DeviceError> {
-        self.close_and_insert_at(0)
-    }
-
     /// Finish the current command buffer and insert it at the given index
     /// in [`self.list`][l].
     ///
@@ -1073,46 +1053,8 @@ impl CommandEncoder {
         snatch_guard: &SnatchGuard,
     ) {
         profiling::scope!("drain_barriers");
-
-        let buffer_barriers = base
-            .buffers
-            .drain_transitions(snatch_guard)
-            .collect::<Vec<_>>();
-        let (transitions, textures) = base.textures.drain_transitions(snatch_guard);
-        let texture_barriers = transitions
-            .into_iter()
-            .enumerate()
-            .map(|(i, p)| p.into_hal(textures[i].unwrap().raw()))
-            .collect::<Vec<_>>();
-
-        unsafe {
-            raw.transition_buffers(&buffer_barriers);
-            raw.transition_textures(&texture_barriers);
-        }
-    }
-
-    pub(crate) fn insert_barriers_from_device_tracker(
-        raw: &mut dyn hal::DynCommandEncoder,
-        base: &mut DeviceTracker,
-        head: &Tracker,
-        snatch_guard: &SnatchGuard,
-    ) {
-        profiling::scope!("insert_barriers_from_device_tracker");
-
-        let buffer_barriers = base
-            .buffers
-            .set_from_tracker_and_drain_transitions(&head.buffers, snatch_guard)
-            .collect::<Vec<_>>();
-
-        let texture_barriers = base
-            .textures
-            .set_from_tracker_and_drain_transitions(&head.textures, snatch_guard)
-            .collect::<Vec<_>>();
-
-        unsafe {
-            raw.transition_buffers(&buffer_barriers);
-            raw.transition_textures(&texture_barriers);
-        }
+        base.buffers.flush(raw, snatch_guard);
+        base.textures.flush(raw, snatch_guard);
     }
 
     /// Encodes the commands not encoded yet (the one just pushed) into the
@@ -1139,6 +1081,9 @@ impl CommandEncoder {
         }
 
         for command in commands {
+            // A declaration stays in force until the next pass ends
+            // (settle.rs); everything else is brought home after it.
+            let declares = matches!(command, ArcCommand::TransitionResources { .. });
             if matches!(
                 command,
                 ArcCommand::RunRenderPass { .. }
@@ -1264,67 +1209,24 @@ impl CommandEncoder {
                         transfer::copy_buffer_to_buffer(
                             &mut state, &src, src_offset, &dst, dst_offset, size,
                         )?;
-                        settle::buffer(state.raw_encoder, state.tracker, &dst, &snatch_guard);
                     }
                     ArcCommand::CopyBufferToTexture { src, dst, size } => {
                         transfer::copy_buffer_to_texture(&mut state, &src, &dst, &size)?;
-                        settle::texture(
-                            state.raw_encoder,
-                            state.tracker,
-                            &dst.texture,
-                            Some(copied_level(&dst.texture, dst.mip_level)),
-                            &snatch_guard,
-                        );
                     }
                     ArcCommand::CopyTextureToBuffer { src, dst, size } => {
                         transfer::copy_texture_to_buffer(&mut state, &src, &dst, &size)?;
-                        settle::texture(
-                            state.raw_encoder,
-                            state.tracker,
-                            &src.texture,
-                            Some(copied_level(&src.texture, src.mip_level)),
-                            &snatch_guard,
-                        );
-                        settle::buffer(
-                            state.raw_encoder,
-                            state.tracker,
-                            &dst.buffer,
-                            &snatch_guard,
-                        );
                     }
                     ArcCommand::CopyTextureToTexture { src, dst, size } => {
                         transfer::copy_texture_to_texture(&mut state, &src, &dst, &size)?;
-                        settle::texture(
-                            state.raw_encoder,
-                            state.tracker,
-                            &src.texture,
-                            Some(copied_level(&src.texture, src.mip_level)),
-                            &snatch_guard,
-                        );
-                        settle::texture(
-                            state.raw_encoder,
-                            state.tracker,
-                            &dst.texture,
-                            Some(copied_level(&dst.texture, dst.mip_level)),
-                            &snatch_guard,
-                        );
                     }
                     ArcCommand::ClearBuffer { dst, offset, size } => {
-                        clear::clear_buffer(&mut state, dst.clone(), offset, size)?;
-                        settle::buffer(state.raw_encoder, state.tracker, &dst, &snatch_guard);
+                        clear::clear_buffer(&mut state, dst, offset, size)?;
                     }
                     ArcCommand::ClearTexture {
                         dst,
                         subresource_range,
                     } => {
-                        clear::clear_texture_cmd(&mut state, dst.clone(), &subresource_range)?;
-                        settle::texture(
-                            state.raw_encoder,
-                            state.tracker,
-                            &dst,
-                            None,
-                            &snatch_guard,
-                        );
+                        clear::clear_texture_cmd(&mut state, dst, &subresource_range)?;
                     }
                     ArcCommand::WriteTimestamp {
                         query_set,
@@ -1360,6 +1262,11 @@ impl CommandEncoder {
                         unreachable!()
                     }
                 }
+            }
+
+            if !declares {
+                let raw = cmd_buf_data.encoder.open_if_closed()?;
+                settle::home(raw, &mut cmd_buf_data.trackers, &snatch_guard);
             }
         }
 
@@ -2206,14 +2113,5 @@ impl WebGpuError for PassStateError {
     fn webgpu_error_type(&self) -> ErrorType {
         let Self { scope: _, inner } = self;
         inner.webgpu_error_type()
-    }
-}
-
-/// Level `mip` of `texture`, every layer: what a copy into it settles
-/// (`settle.rs`).
-fn copied_level(texture: &crate::resource::Texture, mip: u32) -> wgt::TextureSelector {
-    wgt::TextureSelector {
-        mips: mip..mip + 1,
-        layers: texture.full_range.layers.clone(),
     }
 }

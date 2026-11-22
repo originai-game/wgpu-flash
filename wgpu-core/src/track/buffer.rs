@@ -1,8 +1,12 @@
-//! Buffer Trackers
+//! Buffer trackers (wgpu-flash: stateless).
 //!
-//! Buffers are represented by a single state for the whole resource,
-//! a 16 bit bitflag of buffer usages. Because there is only ever
-//! one subresource, they have no selector.
+//! A buffer has one *home* state, all the read states its usage allows
+//! ([`home`]), and it is in that state between commands. A command that
+//! uses it otherwise moves it out of home ([`BufferTracker::set_single`]),
+//! and [`BufferTracker::home_all`] brings everything it moved back once the
+//! command (or pass) is done. So a tracker only knows the few buffers out of
+//! home right now: there is no per-buffer state to look up, merge or fix up
+//! at submission, and encoders can be submitted in any order.
 
 use alloc::{
     sync::{Arc, Weak},
@@ -10,29 +14,48 @@ use alloc::{
 };
 
 use hal::BufferBarrier;
-use wgt::{strict_assert, strict_assert_eq, BufferUses};
+use wgt::{BufferUsages, BufferUses};
 
 use super::{PendingTransition, TrackerIndex};
+use crate::resource::RawResourceAccess as _;
 use crate::{
     resource::{Buffer, Trackable},
     snatch::SnatchGuard,
-    track::{
-        invalid_resource_state, skip_barrier, ResourceMetadata, ResourceMetadataProvider,
-        ResourceUsageCompatibilityError, ResourceUses,
-    },
+    track::{skip_barrier, ResourceUsageCompatibilityError, ResourceUses},
 };
 
 impl ResourceUses for BufferUses {
     const EXCLUSIVE: Self = Self::EXCLUSIVE;
 
     type Selector = ();
+}
 
-    fn bits(self) -> u16 {
-        Self::bits(&self)
+/// The state a buffer with `usage` is in between commands: every read state
+/// its usage allows, or its mapping's for a mappable buffer.
+pub(crate) fn home(usage: BufferUsages) -> BufferUses {
+    if usage.contains(BufferUsages::MAP_READ) {
+        return BufferUses::MAP_READ;
     }
-
-    fn any_exclusive(self) -> bool {
-        self.intersects(Self::EXCLUSIVE)
+    if usage.contains(BufferUsages::MAP_WRITE) {
+        return BufferUses::MAP_WRITE;
+    }
+    let mut s = BufferUses::empty();
+    for (u, st) in [
+        (BufferUsages::COPY_SRC, BufferUses::COPY_SRC),
+        (BufferUsages::VERTEX, BufferUses::VERTEX),
+        (BufferUsages::INDEX, BufferUses::INDEX),
+        (BufferUsages::UNIFORM, BufferUses::UNIFORM),
+        (BufferUsages::STORAGE, BufferUses::STORAGE_READ_ONLY),
+        (BufferUsages::INDIRECT, BufferUses::INDIRECT),
+    ] {
+        if usage.contains(u) {
+            s |= st;
+        }
+    }
+    if s.is_empty() {
+        BufferUses::COPY_DST
+    } else {
+        s
     }
 }
 
@@ -48,14 +71,7 @@ impl BufferBindGroupState {
         }
     }
 
-    /// Optimize the buffer bind group state by sorting it by ID.
-    ///
-    /// When this list of states is merged into a tracker, the memory
-    /// accesses will be in a constant ascending order.
-    pub(crate) fn optimize(&mut self) {
-        self.buffers
-            .sort_unstable_by_key(|(b, _)| b.tracker_index());
-    }
+    pub(crate) fn optimize(&mut self) {}
 
     /// Returns an iterator over the tracked buffers. May contain duplicates.
     pub fn used_resources(&self) -> impl Iterator<Item = &Arc<Buffer>> {
@@ -66,737 +82,287 @@ impl BufferBindGroupState {
     pub fn insert_single(&mut self, buffer: Arc<Buffer>, state: BufferUses) {
         self.buffers.push((buffer, state));
     }
-
-    /// The buffers bound as storage the group writes (`command/settle.rs`).
-    pub fn written(&self) -> impl Iterator<Item = &Arc<Buffer>> {
-        self.buffers
-            .iter()
-            .filter(|(_, s)| s.contains(BufferUses::STORAGE_READ_WRITE))
-            .map(|(b, _)| b)
-    }
 }
 
-/// Stores all buffer state within a single usage scope.
-#[derive(Debug)]
+/// The buffers one usage scope (a dispatch, a pass) uses, with their uses.
+/// Nothing is validated: uses of one buffer are united.
+#[derive(Debug, Default)]
 pub(crate) struct BufferUsageScope {
-    state: Vec<BufferUses>,
-    metadata: ResourceMetadata<Arc<Buffer>>,
-    ordered_uses_mask: BufferUses,
-}
-
-impl Default for BufferUsageScope {
-    fn default() -> Self {
-        Self {
-            state: Vec::new(),
-            metadata: ResourceMetadata::new(),
-            ordered_uses_mask: BufferUses::empty(),
-        }
-    }
+    uses: Vec<(Arc<Buffer>, BufferUses)>,
 }
 
 impl BufferUsageScope {
-    fn tracker_assert_in_bounds(&self, index: usize) {
-        strict_assert!(index < self.state.len());
-        self.metadata.tracker_assert_in_bounds(index);
-    }
     pub fn clear(&mut self) {
-        self.state.clear();
-        self.metadata.clear();
+        self.uses.clear();
     }
 
-    /// Sets the size of all the vectors inside the tracker.
-    ///
-    /// Must be called with the highest possible Buffer ID before
-    /// all unsafe functions are called.
-    pub fn set_size(&mut self, size: usize) {
-        self.state.resize(size, BufferUses::empty());
-        self.metadata.set_size(size);
-    }
+    pub fn set_size(&mut self, _size: usize) {}
 
-    pub fn set_ordered_uses_mask(&mut self, ordered_uses_mask: BufferUses) {
-        self.ordered_uses_mask = ordered_uses_mask;
-    }
+    pub fn set_ordered_uses_mask(&mut self, _ordered_uses_mask: BufferUses) {}
 
-    /// Extend the vectors to let the given index be valid.
-    fn allow_index(&mut self, index: usize) {
-        if index >= self.state.len() {
-            self.set_size(index + 1);
+    fn add(&mut self, buffer: &Arc<Buffer>, state: BufferUses) {
+        match self.uses.iter_mut().find(|(b, _)| Arc::ptr_eq(b, buffer)) {
+            Some((_, s)) => *s |= state,
+            None => self.uses.push((buffer.clone(), state)),
         }
     }
 
-    /// Merge the list of buffer states in the given bind group into this usage scope.
-    ///
-    /// If any of the resulting states is invalid, stops the merge and returns a usage
-    /// conflict with the details of the invalid state.
-    ///
-    /// Because bind groups do not check if the union of all their states is valid,
-    /// this method is allowed to return Err on the first bind group bound.
-    ///
     /// # Safety
     ///
-    /// [`Self::set_size`] must be called with the maximum possible Buffer ID before this
-    /// method is called.
+    /// None: kept for the callers' sake.
     pub unsafe fn merge_bind_group(
         &mut self,
         bind_group: &BufferBindGroupState,
     ) -> Result<(), ResourceUsageCompatibilityError> {
-        for &(ref resource, state) in bind_group.buffers.iter() {
-            let index = resource.tracker_index().as_usize();
-
-            unsafe {
-                self.insert_or_merge(
-                    index as _,
-                    index,
-                    BufferStateProvider::Direct { state },
-                    ResourceMetadataProvider::Direct { resource },
-                )?
-            };
+        for (buffer, state) in &bind_group.buffers {
+            self.add(buffer, *state);
         }
-
         Ok(())
     }
 
-    /// Merge the list of buffer states in the given usage scope into this UsageScope.
-    ///
-    /// If any of the resulting states is invalid, stops the merge and returns a usage
-    /// conflict with the details of the invalid state.
-    ///
-    /// If the given tracker uses IDs higher than the length of internal vectors,
-    /// the vectors will be extended. A call to set_size is not needed.
     pub fn merge_usage_scope(
         &mut self,
         scope: &Self,
     ) -> Result<(), ResourceUsageCompatibilityError> {
-        let incoming_size = scope.state.len();
-        if incoming_size > self.state.len() {
-            self.set_size(incoming_size);
+        for (buffer, state) in &scope.uses {
+            self.add(buffer, *state);
         }
-
-        for index in scope.metadata.owned_indices() {
-            self.tracker_assert_in_bounds(index);
-            scope.tracker_assert_in_bounds(index);
-
-            unsafe {
-                self.insert_or_merge(
-                    index as u32,
-                    index,
-                    BufferStateProvider::Indirect {
-                        state: &scope.state,
-                    },
-                    ResourceMetadataProvider::Indirect {
-                        metadata: &scope.metadata,
-                    },
-                )?;
-            };
-        }
-
         Ok(())
     }
 
-    /// Merge a single state into the UsageScope.
-    ///
-    /// If the resulting state is invalid, returns a usage
-    /// conflict with the details of the invalid state.
-    ///
-    /// If the ID is higher than the length of internal vectors,
-    /// the vectors will be extended. A call to set_size is not needed.
     pub fn merge_single(
         &mut self,
         buffer: &Arc<Buffer>,
         new_state: BufferUses,
     ) -> Result<(), ResourceUsageCompatibilityError> {
-        let index = buffer.tracker_index().as_usize();
-
-        self.allow_index(index);
-
-        self.tracker_assert_in_bounds(index);
-
-        unsafe {
-            self.insert_or_merge(
-                index as _,
-                index,
-                BufferStateProvider::Direct { state: new_state },
-                ResourceMetadataProvider::Direct { resource: buffer },
-            )?;
-        }
-
+        self.add(buffer, new_state);
         Ok(())
     }
 
-    /// Does an insertion operation if the index isn't tracked
-    /// in the current metadata, otherwise merges the given state
-    /// with the current state. If the merging would cause
-    /// a conflict, returns that usage conflict.
-    ///
-    /// # Safety
-    ///
-    /// Indexes must be valid indexes into all arrays passed in
-    /// to this function, either directly or via metadata or provider structs.
-    #[inline(always)]
-    unsafe fn insert_or_merge(
-        &mut self,
-        index32: u32,
-        index: usize,
-        state_provider: BufferStateProvider<'_>,
-        metadata_provider: ResourceMetadataProvider<'_, Arc<Buffer>>,
-    ) -> Result<(), ResourceUsageCompatibilityError> {
-        let currently_owned = unsafe { self.metadata.contains_unchecked(index) };
-
-        if !currently_owned {
-            unsafe {
-                insert(
-                    None,
-                    &mut self.state,
-                    &mut self.metadata,
-                    index,
-                    state_provider,
-                    None,
-                    metadata_provider,
-                )
-            };
-            return Ok(());
-        }
-
-        unsafe {
-            merge(
-                &mut self.state,
-                index32,
-                index,
-                state_provider,
-                metadata_provider,
-            )
+    pub fn remove_usage(&mut self, buffer: &Buffer, usage: BufferUses) {
+        if let Some((_, s)) = self
+            .uses
+            .iter_mut()
+            .find(|(b, _)| core::ptr::eq(Arc::as_ptr(b), buffer))
+        {
+            s.remove(usage);
         }
     }
 
-    /// Removes the indicated usage from the scope.
-    ///
-    /// Note that multiple uses of the same type get merged. It is only
-    /// safe to remove a usage if you are certain you aren't going to
-    /// erase another usage you don't know about.
-    pub fn remove_usage(&mut self, buffer: &Buffer, usage: BufferUses) {
-        let index = buffer.tracker_index().as_usize();
-        if self.metadata.contains(index) {
-            // SAFETY: If the buffer is part of this usage scope, then the index
-            // is in range.
-            unsafe {
-                *self.state.get_unchecked_mut(index) &= !usage;
-            }
-        }
+    /// Takes `buffer`'s entry out of the scope.
+    fn take(&mut self, index: TrackerIndex) -> Option<(Arc<Buffer>, BufferUses)> {
+        let at = self
+            .uses
+            .iter()
+            .position(|(b, _)| b.tracker_index() == index)?;
+        Some(self.uses.swap_remove(at))
     }
 }
 
-/// Stores all buffer state within a command buffer.
+/// The buffers an encoder used, and the few of them out of home now.
 pub(crate) struct BufferTracker {
-    start: Vec<BufferUses>,
-    end: Vec<BufferUses>,
-
-    metadata: ResourceMetadata<Arc<Buffer>>,
-
-    temp: Vec<PendingTransition<BufferUses>>,
-
+    used: Vec<Arc<Buffer>>,
+    /// Bit per tracker index: in `used`.
+    seen: Vec<u64>,
+    out: Vec<(Arc<Buffer>, BufferUses)>,
+    temp: Vec<(Arc<Buffer>, PendingTransition<BufferUses>)>,
     ordered_uses_mask: BufferUses,
 }
 
 impl BufferTracker {
     pub fn new(ordered_uses_mask: BufferUses) -> Self {
         Self {
-            start: Vec::new(),
-            end: Vec::new(),
-
-            metadata: ResourceMetadata::new(),
-
+            used: Vec::new(),
+            seen: Vec::new(),
+            out: Vec::new(),
             temp: Vec::new(),
-
             ordered_uses_mask,
         }
     }
 
-    fn tracker_assert_in_bounds(&self, index: usize) {
-        strict_assert!(index < self.start.len());
-        strict_assert!(index < self.end.len());
-        self.metadata.tracker_assert_in_bounds(index);
+    pub fn set_size(&mut self, _size: usize) {}
+
+    pub fn contains(&self, buffer: &Buffer) -> bool {
+        let i = buffer.tracker_index().as_usize();
+        self.seen
+            .get(i / 64)
+            .is_some_and(|w| w & (1 << (i % 64)) != 0)
     }
 
-    /// Sets the size of all the vectors inside the tracker.
-    ///
-    /// Must be called with the highest possible Buffer ID before
-    /// all unsafe functions are called.
-    pub fn set_size(&mut self, size: usize) {
-        self.start.resize(size, BufferUses::empty());
-        self.end.resize(size, BufferUses::empty());
-
-        self.metadata.set_size(size);
+    pub fn used_resources(&self) -> impl Iterator<Item = &Arc<Buffer>> + '_ {
+        self.used.iter()
     }
 
-    /// Extend the vectors to let the given index be valid.
-    fn allow_index(&mut self, index: usize) {
-        if index >= self.start.len() {
-            self.set_size(index + 1);
+    fn note(&mut self, buffer: &Arc<Buffer>) {
+        let i = buffer.tracker_index().as_usize();
+        if self.seen.len() <= i / 64 {
+            self.seen.resize(i / 64 + 1, 0);
+        }
+        if self.seen[i / 64] & (1 << (i % 64)) == 0 {
+            self.seen[i / 64] |= 1 << (i % 64);
+            self.used.push(buffer.clone());
         }
     }
 
-    /// Returns true if the given buffer is tracked.
-    pub fn contains(&self, buffer: &Buffer) -> bool {
-        self.metadata.contains(buffer.tracker_index().as_usize())
+    /// Moves `buffer` to `state`, queueing the barrier.
+    fn go(&mut self, buffer: &Arc<Buffer>, state: BufferUses) {
+        self.note(buffer);
+        let home = home(buffer.usage);
+        let at = self.out.iter().position(|(b, _)| Arc::ptr_eq(b, buffer));
+        let from = at.map_or(home, |i| self.out[i].1);
+        if !skip_barrier(from, self.ordered_uses_mask, state) {
+            self.temp.push((
+                buffer.clone(),
+                PendingTransition {
+                    id: buffer.tracker_index().as_usize() as u32,
+                    selector: (),
+                    usage: hal::StateTransition { from, to: state },
+                },
+            ));
+        }
+        match (at, state == home) {
+            (Some(i), true) => {
+                self.out.swap_remove(i);
+            }
+            (Some(i), false) => self.out[i].1 = state,
+            (None, true) => {}
+            (None, false) => self.out.push((buffer.clone(), state)),
+        }
     }
 
-    /// Returns a list of all buffers tracked.
-    pub fn used_resources(&self) -> impl Iterator<Item = &Arc<Buffer>> + '_ {
-        self.metadata.owned_resources()
+    /// Writes the barriers queued so far into `raw`.
+    pub fn flush(&mut self, raw: &mut dyn hal::DynCommandEncoder, snatch_guard: &SnatchGuard) {
+        if self.temp.is_empty() {
+            return;
+        }
+        let temp = core::mem::take(&mut self.temp);
+        let barriers = temp
+            .iter()
+            .filter_map(|(buffer, pending)| {
+                Some(BufferBarrier {
+                    buffer: buffer.raw(snatch_guard)?,
+                    usage: pending.usage.clone(),
+                })
+            })
+            .collect::<Vec<_>>();
+        unsafe { raw.transition_buffers(&barriers) };
+        drop(barriers);
+        self.temp = temp;
+        self.temp.clear();
     }
 
-    /// Drains all currently pending transitions.
-    pub fn drain_transitions<'a, 'b: 'a>(
-        &'b mut self,
-        snatch_guard: &'a SnatchGuard<'a>,
-    ) -> impl Iterator<Item = BufferBarrier<'a, dyn hal::DynBuffer>> {
-        let buffer_barriers = self.temp.drain(..).map(|pending| {
-            let buf = unsafe { self.metadata.get_resource_unchecked(pending.id as _) };
-            pending.into_hal(buf, snatch_guard)
-        });
-        buffer_barriers
-    }
-
-    /// Sets the state of a single buffer.
-    ///
-    /// If a transition is needed to get the buffer into the given state, that transition
-    /// is returned. No more than one transition is needed.
-    ///
-    /// If the ID is higher than the length of internal vectors,
-    /// the vectors will be extended. A call to set_size is not needed.
+    /// Moves `buffer` to `state`; the barrier, if one is needed.
     pub fn set_single(
         &mut self,
         buffer: &Arc<Buffer>,
         state: BufferUses,
     ) -> Option<PendingTransition<BufferUses>> {
-        let index: usize = buffer.tracker_index().as_usize();
-
-        self.allow_index(index);
-
-        self.tracker_assert_in_bounds(index);
-
-        unsafe {
-            self.insert_or_barrier_update(
-                index,
-                BufferStateProvider::Direct { state },
-                None,
-                ResourceMetadataProvider::Direct { resource: buffer },
-            )
-        };
-
-        strict_assert!(self.temp.len() <= 1);
-
-        self.temp.pop()
+        let before = self.temp.len();
+        self.go(buffer, state);
+        (self.temp.len() > before)
+            .then(|| self.temp.pop())
+            .flatten()
+            .map(|(_, p)| p)
     }
 
-    /// Sets the given state for all buffers in the given UsageScope.
-    ///
-    /// If a transition is needed to get the buffers into the needed state,
-    /// those transitions are stored within the tracker. A subsequent
-    /// call to [`Self::drain_transitions`] is needed to get those transitions.
-    ///
-    /// If the ID is higher than the length of internal vectors,
-    /// the vectors will be extended. A call to set_size is not needed.
+    /// Records `buffer` as in `state` without a barrier (where it already is).
+    pub fn adopt(&mut self, buffer: &Arc<Buffer>, state: BufferUses) {
+        self.note(buffer);
+        if !state.is_empty() && state != home(buffer.usage) {
+            self.out.retain(|(b, _)| !Arc::ptr_eq(b, buffer));
+            self.out.push((buffer.clone(), state));
+        }
+    }
+
+    /// Moves every buffer of `scope` to its uses there.
     pub fn set_from_usage_scope(&mut self, scope: &BufferUsageScope) {
-        let incoming_size = scope.state.len();
-        if incoming_size > self.start.len() {
-            self.set_size(incoming_size);
-        }
-
-        for index in scope.metadata.owned_indices() {
-            self.tracker_assert_in_bounds(index);
-            scope.tracker_assert_in_bounds(index);
-            unsafe {
-                self.insert_or_barrier_update(
-                    index,
-                    BufferStateProvider::Indirect {
-                        state: &scope.state,
-                    },
-                    None,
-                    ResourceMetadataProvider::Indirect {
-                        metadata: &scope.metadata,
-                    },
-                )
-            }
+        for (buffer, state) in &scope.uses {
+            self.go(buffer, *state);
         }
     }
 
-    /// Iterates through all buffers in the given bind group and adopts
-    /// the state given for those buffers in the UsageScope. It also
-    /// removes all touched buffers from the usage scope.
-    ///
-    /// If a transition is needed to get the buffers into the needed state,
-    /// those transitions are stored within the tracker. A subsequent
-    /// call to [`Self::drain_transitions`] is needed to get those transitions.
-    ///
-    /// This is a really funky method used by Compute Passes to generate
-    /// barriers after a call to dispatch without needing to iterate
-    /// over all elements in the usage scope. We use each the
-    /// a given iterator of ids as a source of which IDs to look at.
-    /// All the IDs must have first been added to the usage scope.
-    ///
-    /// # Panics
-    ///
-    /// If a resource identified by `index_source` is not found in the usage
-    /// scope.
+    /// Moves the buffers of `scope` named by `index_source` to their uses
+    /// there and takes them out of the scope.
     pub fn set_and_remove_from_usage_scope_sparse(
         &mut self,
         scope: &mut BufferUsageScope,
         index_source: impl IntoIterator<Item = TrackerIndex>,
     ) {
-        let incoming_size = scope.state.len();
-        if incoming_size > self.start.len() {
-            self.set_size(incoming_size);
-        }
-
         for index in index_source {
-            let index = index.as_usize();
-
-            scope.tracker_assert_in_bounds(index);
-
-            if unsafe { !scope.metadata.contains_unchecked(index) } {
-                continue;
+            if let Some((buffer, state)) = scope.take(index) {
+                self.go(&buffer, state);
             }
-
-            // SAFETY: we checked that the index is in bounds for the scope, and
-            // called `set_size` to ensure it is valid for `self`.
-            unsafe {
-                self.insert_or_barrier_update(
-                    index,
-                    BufferStateProvider::Indirect {
-                        state: &scope.state,
-                    },
-                    None,
-                    ResourceMetadataProvider::Indirect {
-                        metadata: &scope.metadata,
-                    },
-                )
-            };
-
-            unsafe { scope.metadata.remove(index) };
         }
     }
 
-    /// If the resource isn't tracked
-    /// - Inserts the given resource.
-    /// - Uses the `start_state_provider` to populate `start_states`
-    /// - Uses either `end_state_provider` or `start_state_provider`
-    ///   to populate `current_states`.
-    ///
-    /// If the resource is tracked
-    /// - Inserts barriers from the state in `current_states`
-    ///   to the state provided by `start_state_provider`.
-    /// - Updates the `current_states` with either the state from
-    ///   `end_state_provider` or `start_state_provider`.
-    ///
-    /// Any barriers are added to the barrier vector.
-    ///
-    /// # Safety
-    ///
-    /// Indexes must be valid indexes into all arrays passed in
-    /// to this function, either directly or via metadata or provider structs.
-    #[inline(always)]
-    unsafe fn insert_or_barrier_update(
-        &mut self,
-        index: usize,
-        start_state_provider: BufferStateProvider<'_>,
-        end_state_provider: Option<BufferStateProvider<'_>>,
-        metadata_provider: ResourceMetadataProvider<'_, Arc<Buffer>>,
-    ) {
-        let currently_owned = unsafe { self.metadata.contains_unchecked(index) };
-
-        if !currently_owned {
-            // wgpu-flash: met in its settled state (see the texture tracker's
-            // `insert_or_barrier_update`), so the first barrier is inline.
-            let settled =
-                crate::command::settle::buffer_uses(unsafe { metadata_provider.get(index) }.usage);
-            if settled.is_empty() {
-                unsafe {
-                    insert(
-                        Some(&mut self.start),
-                        &mut self.end,
-                        &mut self.metadata,
-                        index,
-                        start_state_provider,
-                        end_state_provider,
-                        metadata_provider,
-                    )
-                };
-                return;
-            }
-            unsafe {
-                insert(
-                    Some(&mut self.start),
-                    &mut self.end,
-                    &mut self.metadata,
-                    index,
-                    BufferStateProvider::Direct { state: settled },
-                    None,
-                    metadata_provider.clone(),
-                )
-            };
+    /// Brings every buffer out of home back, queueing the barriers.
+    pub fn home_all(&mut self) {
+        for (buffer, from) in core::mem::take(&mut self.out) {
+            self.temp.push((
+                buffer.clone(),
+                PendingTransition {
+                    id: buffer.tracker_index().as_usize() as u32,
+                    selector: (),
+                    usage: hal::StateTransition {
+                        from,
+                        to: home(buffer.usage),
+                    },
+                },
+            ));
         }
+    }
 
-        let update_state_provider =
-            end_state_provider.unwrap_or_else(|| start_state_provider.clone());
-        unsafe {
-            barrier(
-                &mut self.end,
-                index,
-                start_state_provider,
-                &mut self.temp,
-                self.ordered_uses_mask,
-            )
-        };
-
-        unsafe { update(&mut self.end, index, update_state_provider) };
+    pub(crate) fn is_home(&self) -> bool {
+        self.out.is_empty()
     }
 }
 
-/// Stores all buffer state within a device.
+/// The device's: the queue's own writes (an encoder of its own), and every
+/// buffer made, which a lost device destroys.
 pub(crate) struct DeviceBufferTracker {
-    current_states: Vec<BufferUses>,
-    metadata: ResourceMetadata<Weak<Buffer>>,
-    temp: Vec<PendingTransition<BufferUses>>,
-    ordered_uses_mask: BufferUses,
+    pub(crate) writes: BufferTracker,
+    made: Vec<Weak<Buffer>>,
 }
 
 impl DeviceBufferTracker {
     pub fn new(ordered_uses_mask: BufferUses) -> Self {
         Self {
-            current_states: Vec::new(),
-            metadata: ResourceMetadata::new(),
-            temp: Vec::new(),
-            ordered_uses_mask,
+            writes: BufferTracker::new(ordered_uses_mask),
+            made: Vec::new(),
         }
     }
 
-    fn tracker_assert_in_bounds(&self, index: usize) {
-        strict_assert!(index < self.current_states.len());
-        self.metadata.tracker_assert_in_bounds(index);
-    }
-
-    /// Extend the vectors to let the given index be valid.
-    fn allow_index(&mut self, index: usize) {
-        if index >= self.current_states.len() {
-            self.current_states.resize(index + 1, BufferUses::empty());
-            self.metadata.set_size(index + 1);
-        }
-    }
-
-    /// Returns a list of all buffers tracked.
     pub fn used_resources(&self) -> impl Iterator<Item = &Weak<Buffer>> + '_ {
-        self.metadata.owned_resources()
+        self.made.iter()
     }
 
-    /// Inserts a single buffer and its state into the resource tracker.
-    ///
-    /// If the resource already exists in the tracker, it will be overwritten.
+    /// A buffer made, in `state` (empty: at home); the queue's writes bring
+    /// it home.
     pub fn insert_single(&mut self, buffer: &Arc<Buffer>, state: BufferUses) {
-        let index = buffer.tracker_index().as_usize();
-
-        self.allow_index(index);
-
-        self.tracker_assert_in_bounds(index);
-
-        unsafe {
-            insert(
-                None,
-                &mut self.current_states,
-                &mut self.metadata,
-                index,
-                BufferStateProvider::Direct { state },
-                None,
-                ResourceMetadataProvider::Direct {
-                    resource: &Arc::downgrade(buffer),
-                },
-            )
+        if self.made.len() >= 64 && self.made.len().is_power_of_two() {
+            self.made.retain(|b| b.strong_count() > 0);
         }
+        self.made.push(Arc::downgrade(buffer));
+        self.writes.adopt(buffer, state);
     }
 
-    /// Sets the state of a single buffer.
-    ///
-    /// If a transition is needed to get the buffer into the given state, that transition
-    /// is returned. No more than one transition is needed.
     pub fn set_single(
         &mut self,
         buffer: &Arc<Buffer>,
         state: BufferUses,
     ) -> Option<PendingTransition<BufferUses>> {
-        let index: usize = buffer.tracker_index().as_usize();
-
-        self.tracker_assert_in_bounds(index);
-
-        let start_state_provider = BufferStateProvider::Direct { state };
-
-        unsafe {
-            barrier(
-                &mut self.current_states,
-                index,
-                start_state_provider.clone(),
-                &mut self.temp,
-                self.ordered_uses_mask,
-            )
-        };
-        unsafe { update(&mut self.current_states, index, start_state_provider) };
-
-        strict_assert!(self.temp.len() <= 1);
-
-        self.temp.pop()
+        self.writes.set_single(buffer, state)
     }
 
-    /// Sets the given state for all buffers in the given tracker.
-    ///
-    /// If a transition is needed to get the buffers into the needed state,
-    /// those transitions are returned.
-    pub fn set_from_tracker_and_drain_transitions<'a, 'b: 'a>(
-        &'a mut self,
-        tracker: &'a BufferTracker,
-        snatch_guard: &'b SnatchGuard<'b>,
-    ) -> impl Iterator<Item = BufferBarrier<'a, dyn hal::DynBuffer>> {
-        for index in tracker.metadata.owned_indices() {
-            self.tracker_assert_in_bounds(index);
-
-            let start_state_provider = BufferStateProvider::Indirect {
-                state: &tracker.start,
-            };
-            let end_state_provider = BufferStateProvider::Indirect {
-                state: &tracker.end,
-            };
-            unsafe {
-                barrier(
-                    &mut self.current_states,
-                    index,
-                    start_state_provider,
-                    &mut self.temp,
-                    self.ordered_uses_mask,
-                )
-            };
-            unsafe { update(&mut self.current_states, index, end_state_provider) };
-        }
-
-        self.temp.drain(..).map(|pending| {
-            let buf = unsafe { tracker.metadata.get_resource_unchecked(pending.id as _) };
-            pending.into_hal(buf, snatch_guard)
-        })
-    }
-}
-
-/// Source of Buffer State.
-#[derive(Debug, Clone)]
-enum BufferStateProvider<'a> {
-    /// Get a state that was provided directly.
-    Direct { state: BufferUses },
-    /// Get a state from an an array of states.
-    Indirect { state: &'a [BufferUses] },
-}
-impl BufferStateProvider<'_> {
-    /// Gets the state from the provider, given a resource ID index.
-    ///
-    /// # Safety
-    ///
-    /// Index must be in bounds for the indirect source iff this is in the indirect state.
-    #[inline(always)]
-    unsafe fn get_state(&self, index: usize) -> BufferUses {
-        match *self {
-            BufferStateProvider::Direct { state } => state,
-            BufferStateProvider::Indirect { state } => {
-                strict_assert!(index < state.len());
-                *unsafe { state.get_unchecked(index) }
-            }
-        }
-    }
-}
-
-#[inline(always)]
-unsafe fn insert<T: Clone>(
-    start_states: Option<&mut [BufferUses]>,
-    current_states: &mut [BufferUses],
-    resource_metadata: &mut ResourceMetadata<T>,
-    index: usize,
-    start_state_provider: BufferStateProvider<'_>,
-    end_state_provider: Option<BufferStateProvider<'_>>,
-    metadata_provider: ResourceMetadataProvider<'_, T>,
-) {
-    let new_start_state = unsafe { start_state_provider.get_state(index) };
-    let new_end_state =
-        end_state_provider.map_or(new_start_state, |p| unsafe { p.get_state(index) });
-
-    // This should only ever happen with a wgpu bug, but let's just double
-    // check that resource states don't have any conflicts.
-    strict_assert_eq!(invalid_resource_state(new_start_state), false);
-    strict_assert_eq!(invalid_resource_state(new_end_state), false);
-
-    unsafe {
-        if let Some(&mut ref mut start_state) = start_states {
-            *start_state.get_unchecked_mut(index) = new_start_state;
-        }
-        *current_states.get_unchecked_mut(index) = new_end_state;
-
-        let resource = metadata_provider.get(index);
-        resource_metadata.insert(index, resource.clone());
-    }
-}
-
-#[inline(always)]
-unsafe fn merge(
-    current_states: &mut [BufferUses],
-    _index32: u32,
-    index: usize,
-    state_provider: BufferStateProvider<'_>,
-    metadata_provider: ResourceMetadataProvider<'_, Arc<Buffer>>,
-) -> Result<(), ResourceUsageCompatibilityError> {
-    let current_state = unsafe { current_states.get_unchecked_mut(index) };
-    let new_state = unsafe { state_provider.get_state(index) };
-
-    let merged_state = *current_state | new_state;
-
-    if invalid_resource_state(merged_state) {
-        return Err(ResourceUsageCompatibilityError::from_buffer(
-            unsafe { metadata_provider.get(index) },
-            *current_state,
-            new_state,
-        ));
+    pub fn home_all(&mut self) {
+        self.writes.home_all();
     }
 
-    *current_state = merged_state;
-
-    Ok(())
-}
-
-#[inline(always)]
-unsafe fn barrier(
-    current_states: &mut [BufferUses],
-    index: usize,
-    state_provider: BufferStateProvider<'_>,
-    barriers: &mut Vec<PendingTransition<BufferUses>>,
-    ordered_uses_mask: BufferUses,
-) {
-    let current_state = unsafe { *current_states.get_unchecked(index) };
-    let new_state = unsafe { state_provider.get_state(index) };
-
-    if skip_barrier(current_state, ordered_uses_mask, new_state) {
-        return;
+    pub fn flush(&mut self, raw: &mut dyn hal::DynCommandEncoder, snatch_guard: &SnatchGuard) {
+        self.writes.flush(raw, snatch_guard);
     }
 
-    barriers.push(PendingTransition {
-        id: index as _,
-        selector: (),
-        usage: hal::StateTransition {
-            from: current_state,
-            to: new_state,
-        },
-    });
-}
-
-#[inline(always)]
-unsafe fn update(
-    current_states: &mut [BufferUses],
-    index: usize,
-    state_provider: BufferStateProvider<'_>,
-) {
-    let current_state = unsafe { current_states.get_unchecked_mut(index) };
-    let new_state = unsafe { state_provider.get_state(index) };
-
-    *current_state = new_state;
+    pub(crate) fn is_home(&self) -> bool {
+        self.writes.is_home()
+    }
 }

@@ -99,7 +99,6 @@ mod blas;
 mod buffer;
 mod metadata;
 mod query_set;
-mod range;
 mod stateless;
 mod texture;
 
@@ -107,7 +106,7 @@ use crate::{
     binding_model, command,
     lock::{rank, Mutex},
     pipeline,
-    resource::{self, Labeled, RawResourceAccess, ResourceErrorIdent, Trackable},
+    resource::{self, RawResourceAccess, ResourceErrorIdent, Trackable},
     snatch::SnatchGuard,
     track::blas::BlasTracker,
 };
@@ -122,7 +121,6 @@ pub(crate) use crate::track::query_set::QuerySetTracker;
 pub(crate) use buffer::{
     BufferBindGroupState, BufferTracker, BufferUsageScope, DeviceBufferTracker,
 };
-use metadata::{ResourceMetadata, ResourceMetadataProvider};
 pub(crate) use stateless::StatelessTracker;
 pub(crate) use texture::{
     DeviceTextureTracker, TextureTracker, TextureTrackerSetSingle, TextureUsageScope,
@@ -266,8 +264,6 @@ pub(crate) struct PendingTransition<S: ResourceUses> {
     pub usage: hal::StateTransition<S>,
 }
 
-pub(crate) type PendingTransitionList = Vec<PendingTransition<wgt::TextureUses>>;
-
 impl PendingTransition<wgt::BufferUses> {
     /// Produce the hal barrier corresponding to the transition.
     pub fn into_hal<'a>(
@@ -321,19 +317,6 @@ pub(crate) trait ResourceUses:
 
     /// The selector used by this resource.
     type Selector: fmt::Debug;
-
-    /// Turn the resource into a pile of bits.
-    fn bits(self) -> u16;
-    /// Returns true if any of the uses are exclusive.
-    fn any_exclusive(self) -> bool;
-}
-
-/// Returns true if the given states violates the usage scope rule
-/// of any(inclusive) XOR one(exclusive)
-fn invalid_resource_state<T: ResourceUses>(state: T) -> bool {
-    // Is power of two also means "is one bit set". We check for this as if
-    // we're in any exclusive state, we must only be in a single state.
-    state.any_exclusive() && !state.bits().is_power_of_two()
 }
 
 /// Returns true if the transition from one state to another does not require
@@ -365,39 +348,6 @@ pub enum ResourceUsageCompatibilityError {
 impl WebGpuError for ResourceUsageCompatibilityError {
     fn webgpu_error_type(&self) -> ErrorType {
         ErrorType::Validation
-    }
-}
-
-impl ResourceUsageCompatibilityError {
-    fn from_buffer(
-        buffer: &resource::Buffer,
-        current_state: wgt::BufferUses,
-        new_state: wgt::BufferUses,
-    ) -> Self {
-        Self::Buffer {
-            res: buffer.error_ident(),
-            invalid_use: InvalidUse {
-                current_state,
-                new_state,
-            },
-        }
-    }
-
-    fn from_texture(
-        texture: &resource::Texture,
-        selector: wgt::TextureSelector,
-        current_state: wgt::TextureUses,
-        new_state: wgt::TextureUses,
-    ) -> Self {
-        Self::Texture {
-            res: texture.error_ident(),
-            mip_levels: selector.mips,
-            array_layers: selector.layers,
-            invalid_use: InvalidUse {
-                current_state,
-                new_state,
-            },
-        }
     }
 }
 

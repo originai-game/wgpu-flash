@@ -6,7 +6,8 @@
 //! begins the hal render pass at once. Its barriers are the attachments' and
 //! whatever the caller declared before the pass with
 //! `CommandEncoder::transition_resources`: what the pass binds is not
-//! tracked, and is readable as every write settles (`settle.rs`). Resources the pass refers to are kept alive by the encoder's
+//! tracked, and is readable as everything is in its home state between
+//! commands (`settle.rs`). Resources the pass refers to are kept alive by the encoder's
 //! tracker until its submission is done.
 //!
 //! A device with indirect draw validation (DX12) still records its passes:
@@ -16,7 +17,7 @@ use alloc::{boxed::Box, sync::Arc};
 use core::mem;
 
 use smallvec::SmallVec;
-use wgt::{BufferAddress, DynamicOffset, TextureSelector};
+use wgt::{BufferAddress, DynamicOffset};
 
 use super::query::QueryResetMap;
 use super::settle;
@@ -30,7 +31,7 @@ use crate::{
     device::Device,
     hal_label,
     pipeline::PipelineFlags,
-    resource::{Buffer, ParentDevice as _, QuerySet, RawResourceAccess as _, Texture},
+    resource::{Buffer, ParentDevice as _, QuerySet, RawResourceAccess as _},
     snatch::SnatchGuard,
 };
 
@@ -45,10 +46,6 @@ pub(crate) struct LivePass {
     pipeline_flags: PipelineFlags,
     occlusion_query_set: Option<Arc<QuerySet>>,
     active_query: Option<(Arc<QuerySet>, u32)>,
-    /// The attachments, settled when the pass ends (`settle.rs`).
-    attachments: SmallVec<[(Arc<Texture>, TextureSelector); 4]>,
-    /// The groups bound that write storage, settled when the pass ends.
-    written: SmallVec<[Arc<BindGroup>; 2]>,
 }
 
 // SAFETY: a live pass holds what its encoder's mutex holds while the pass
@@ -71,14 +68,6 @@ impl LivePass {
         mut data: CommandBufferMutable,
     ) -> Result<Box<Self>, (CommandBufferMutable, RenderPassError)> {
         let device = data.encoder.device.clone();
-        let attachments = pass
-            .color_attachments
-            .iter()
-            .flatten()
-            .flat_map(|at| core::iter::once(&at.view).chain(at.resolve_target.as_ref()))
-            .chain(pass.depth_stencil_attachment.as_ref().map(|at| &at.view))
-            .map(|view| (view.parent.clone(), view.selector.clone()))
-            .collect();
         let res = (|| {
             let snatch_guard = device.snatchable_lock.read();
             let indices = &device.tracker_indices;
@@ -123,27 +112,20 @@ impl LivePass {
                 pipeline_flags: PipelineFlags::empty(),
                 occlusion_query_set: pass.occlusion_query_set.take(),
                 active_query: None,
-                attachments,
-                written: SmallVec::new(),
             })),
             Err(e) => Err((data, e.map_pass_err(PassErrorScope::Pass))),
         }
     }
 
-    /// Ends the hal render pass, settles what it wrote and gives the
-    /// encoder's state back.
+    /// Ends the hal render pass, brings what it (and the declarations
+    /// before it) moved out of home back, and gives the encoder's state back.
     pub(super) fn end(self: Box<Self>) -> CommandBufferMutable {
         let mut this = *self;
         let guard = this.device.snatchable_lock.read();
         let data = &mut this.data;
         let raw = data.encoder.raw.as_mut();
         unsafe { raw.end_render_pass() };
-        for (texture, selector) in this.attachments.drain(..) {
-            settle::texture(raw, &mut data.trackers, &texture, Some(selector), &guard);
-        }
-        for group in &this.written {
-            settle::group(raw, &mut data.trackers, group, &guard);
-        }
+        settle::home(raw, &mut data.trackers, &guard);
         drop(guard);
         this.data
     }
@@ -210,9 +192,6 @@ impl LivePass {
                     return Ok(());
                 };
                 let group = self.data.trackers.bind_groups.insert_single(group).clone();
-                if settle::writes(&group) && !self.written.iter().any(|w| Arc::ptr_eq(w, &group)) {
-                    self.written.push(group.clone());
-                }
                 self.groups[i] = Some((group, SmallVec::from_slice(offsets)));
                 self.bind(&guard, i)?;
             }

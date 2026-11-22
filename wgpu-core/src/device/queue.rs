@@ -21,8 +21,7 @@ use crate::{
     command::{
         extract_texture_selector, validate_linear_texture_data, validate_texture_buffer_copy,
         validate_texture_copy_dst_format, validate_texture_copy_range, ClearError,
-        CommandAllocator, CommandBuffer, CommandEncoder, CommandEncoderError, CopySide,
-        TransferError,
+        CommandAllocator, CommandBuffer, CommandEncoderError, CopySide, TransferError,
     },
     device::{DeviceError, WaitIdleError},
     get_lowest_common_denom,
@@ -137,15 +136,7 @@ impl Queue {
         // If it's already in PRESENT, this produces no barriers and we can skip the submission.
         let pending = {
             let mut trackers = device.trackers.lock();
-            let pending: Vec<track::PendingTransition<wgt::TextureUses>> = trackers
-                .textures
-                .set_single(
-                    texture,
-                    texture.full_range.clone(),
-                    wgt::TextureUses::PRESENT,
-                )
-                .collect();
-            pending
+            trackers.textures.present(texture)
         };
 
         if pending.is_empty() {
@@ -350,9 +341,6 @@ pub(crate) struct PendingWrites {
     temp_resources: Vec<TempResource>,
     dst_buffers: FastHashMap<TrackerIndex, Arc<Buffer>>,
     dst_textures: FastHashMap<TrackerIndex, Arc<Texture>>,
-    /// Written here and not yet made readable (`settle`).
-    unsettled_buffers: FastHashMap<TrackerIndex, Arc<Buffer>>,
-    unsettled_textures: FastHashMap<TrackerIndex, Arc<Texture>>,
     copied_blas_s: FastHashMap<TrackerIndex, Arc<Blas>>,
     instance_flags: wgt::InstanceFlags,
 }
@@ -368,23 +356,17 @@ impl PendingWrites {
             temp_resources: Vec::new(),
             dst_buffers: FastHashMap::default(),
             dst_textures: FastHashMap::default(),
-            unsettled_buffers: FastHashMap::default(),
-            unsettled_textures: FastHashMap::default(),
             copied_blas_s: FastHashMap::default(),
             instance_flags,
         }
     }
 
     pub fn insert_buffer(&mut self, buffer: &Arc<Buffer>) {
-        self.unsettled_buffers
-            .insert(buffer.tracker_index(), buffer.clone());
         self.dst_buffers
             .insert(buffer.tracker_index(), buffer.clone());
     }
 
     pub fn insert_texture(&mut self, texture: &Arc<Texture>) {
-        self.unsettled_textures
-            .insert(texture.tracker_index(), texture.clone());
         self.dst_textures
             .insert(texture.tracker_index(), texture.clone());
     }
@@ -411,57 +393,19 @@ impl PendingWrites {
             .push(TempResource::StagingBuffer(buffer));
     }
 
-    /// Leaves every buffer and texture written here so far readable: in
-    /// all the read states its usage allows (`command/settle.rs`), at the end of the
-    /// writes' command buffer, which runs ahead of everything submitted with
-    /// it. A render pass binds what it reads without a barrier
-    /// (`command/live.rs`), so an upload has to end readable.
+    /// Brings every buffer and texture the queue's own writes moved out of
+    /// home back (`command/settle.rs`), at the end of the writes' command
+    /// buffer, which runs ahead of everything submitted with it.
     fn settle(&mut self, device: &Device, snatch_guard: &SnatchGuard) {
-        if !self.is_recording
-            || (self.unsettled_buffers.is_empty() && self.unsettled_textures.is_empty())
-        {
+        let mut trackers = device.trackers.lock();
+        if trackers.buffers.is_home() && trackers.textures.is_home() {
             return;
         }
-        let mut trackers = device.trackers.lock();
-        let buffer_barriers = mem::take(&mut self.unsettled_buffers)
-            .into_values()
-            .filter_map(|buffer| {
-                let to = crate::command::settle::buffer_uses(buffer.usage);
-                if to.is_empty() {
-                    return None;
-                }
-                let pending = trackers.buffers.set_single(&buffer, to)?;
-                buffer.raw(snatch_guard)?;
-                Some((buffer, pending))
-            })
-            .collect::<Vec<_>>();
-        let (buffers, pendings): (Vec<_>, Vec<_>) = buffer_barriers.into_iter().unzip();
-        let hal_buffers = pendings
-            .into_iter()
-            .zip(buffers.iter())
-            .map(|(p, b)| p.into_hal(b, snatch_guard))
-            .collect::<Vec<_>>();
-        let mut hal_textures = Vec::new();
-        let textures = mem::take(&mut self.unsettled_textures);
-        for texture in textures.values() {
-            let to = crate::command::settle::texture_uses(texture.desc.usage);
-            let Ok(raw) = texture.try_raw(snatch_guard) else {
-                continue;
-            };
-            if to.is_empty() {
-                continue;
-            }
-            hal_textures.extend(
-                trackers
-                    .textures
-                    .set_single(texture, texture.full_range.clone(), to)
-                    .map(|pending| pending.into_hal(raw)),
-            );
-        }
-        unsafe {
-            self.command_encoder.transition_buffers(&hal_buffers);
-            self.command_encoder.transition_textures(&hal_textures);
-        }
+        let encoder = self.activate();
+        trackers.buffers.home_all();
+        trackers.textures.home_all();
+        trackers.buffers.flush(encoder, snatch_guard);
+        trackers.textures.flush(encoder, snatch_guard);
     }
 
     fn pre_submit(
@@ -1374,28 +1318,7 @@ impl Queue {
                             break 'error Err(e.into());
                         }
 
-                        // execute resource transitions
-                        if let Err(e) = baked.encoder.open_pass(hal_label(
-                            Some("(wgpu internal) Transit"),
-                            self.device.instance_flags,
-                        )) {
-                            break 'error Err(e.into());
-                        }
-
-                        //Note: locking the trackers has to be done after the storages
                         let mut trackers = self.device.trackers.lock();
-                        //Note: stateless trackers are not merged:
-                        // device already knows these resources exist.
-                        CommandEncoder::insert_barriers_from_device_tracker(
-                            baked.encoder.raw.as_mut(),
-                            &mut trackers,
-                            &baked.trackers,
-                            &submission.snatch_guard,
-                        );
-
-                        if let Err(e) = baked.encoder.close_and_push_front() {
-                            break 'error Err(e.into());
-                        }
 
                         // Transition surface textures into `Present` state.
                         // Note: we could technically do it after all of the command buffers,
@@ -1409,11 +1332,7 @@ impl Queue {
                             }
                             let texture_barriers = trackers
                                 .textures
-                                .set_from_usage_scope_and_drain_transitions(
-                                    &used_surface_textures,
-                                    &submission.snatch_guard,
-                                )
-                                .collect::<Vec<_>>();
+                                .present_scope(&used_surface_textures, &submission.snatch_guard);
                             unsafe {
                                 baked.encoder.raw.transition_textures(&texture_barriers);
                             };
@@ -1593,8 +1512,7 @@ impl Queue {
 
             let texture_barriers = trackers
                 .textures
-                .set_from_usage_scope_and_drain_transitions(&used_surface_textures, &snatch_guard)
-                .collect::<Vec<_>>();
+                .present_scope(&used_surface_textures, &snatch_guard);
             unsafe {
                 pending_writes
                     .command_encoder
