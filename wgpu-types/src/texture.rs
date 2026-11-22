@@ -526,6 +526,16 @@ pub struct TextureDescriptor<L, V> {
     ///
     /// Note: currently, only the srgb-ness is allowed to change. (ex: `Rgba8Unorm` texture + `Rgba8UnormSrgb` view)
     pub view_formats: V,
+    /// For devices without [`Features::CORE_FEATURES_AND_LIMITS`](crate::Features::CORE_FEATURES_AND_LIMITS)
+    /// (WebGPU compatibility mode): views of this texture used as bindings must have this as
+    /// their `dimension`. Pass it explicitly, or pass `None` to have it inferred from the
+    /// texture's dimension and layer count. A 2D texture with 6 layers is inferred as
+    /// [`TextureViewDimension::D2Array`], so pass [`TextureViewDimension::Cube`] for a cube map.
+    ///
+    /// Only the WebGPU backend passes it on (as `textureBindingViewDimension`); the other
+    /// backends ignore it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub texture_binding_view_dimension: Option<TextureViewDimension>,
 }
 
 impl<L, V> TextureDescriptor<L, V> {
@@ -544,6 +554,7 @@ impl<L, V> TextureDescriptor<L, V> {
             format: self.format,
             usage: self.usage,
             view_formats: self.view_formats.clone(),
+            texture_binding_view_dimension: self.texture_binding_view_dimension,
         }
     }
 
@@ -563,6 +574,7 @@ impl<L, V> TextureDescriptor<L, V> {
             format: self.format,
             usage: self.usage,
             view_formats: v_fun(&self.view_formats),
+            texture_binding_view_dimension: self.texture_binding_view_dimension,
         }
     }
 
@@ -585,6 +597,7 @@ impl<L, V> TextureDescriptor<L, V> {
     ///   format: wgpu::TextureFormat::Rgba8Sint,
     ///   usage: wgpu::TextureUsages::empty(),
     ///   view_formats: &[],
+    ///   texture_binding_view_dimension: None,
     /// };
     ///
     /// assert_eq!(desc.mip_level_size(0), Some(wgpu::Extent3d { width: 100, height: 60, depth_or_array_layers: 1 }));

@@ -2602,6 +2602,9 @@ impl dispatch::DeviceInterface for WebDevice {
             })
             .collect::<Vec<js_sys::JsString>>();
         mapped_desc.set_view_formats(&mapped_view_formats);
+        if let Some(dimension) = desc.texture_binding_view_dimension {
+            mapped_desc.set_texture_binding_view_dimension(map_texture_view_dimension(dimension));
+        }
 
         let texture = self.inner.create_texture(&mapped_desc).unwrap();
         WebTexture {
