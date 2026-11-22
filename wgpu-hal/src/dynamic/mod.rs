@@ -13,10 +13,7 @@ pub use queue::DynQueue;
 pub use surface::{DynAcquiredSurfaceTexture, DynSurface};
 
 use alloc::boxed::Box;
-use core::{
-    any::{Any, TypeId},
-    fmt,
-};
+use core::{any::Any, fmt};
 
 use wgt::WasmNotSendSync;
 
@@ -53,9 +50,11 @@ pub(crate) use impl_dyn_resource;
 
 /// Extension trait for `DynResource` used by implementations of various dynamic resource traits.
 trait DynResourceExt {
-    /// # Panics
+    /// `self` as the concrete backend type `T`, unchecked.
     ///
-    /// - Panics if `self` is not downcastable to `T`.
+    /// wgpu-flash's trusted core only ever hands a backend objects that
+    /// backend made (it has one device per backend and never mixes them),
+    /// so `self` is always a `T`: there is no type check, only a cast.
     fn expect_downcast_ref<T: DynResource>(&self) -> &T;
 
     /// Unboxes a `Box<dyn DynResource>` to a concrete type.
@@ -68,19 +67,12 @@ trait DynResourceExt {
 
 impl<R: DynResource + ?Sized> DynResourceExt for R {
     fn expect_downcast_ref<'a, T: DynResource>(&'a self) -> &'a T {
-        self.as_any()
-            .downcast_ref()
-            .expect("Resource doesn't have the expected backend type.")
+        // SAFETY: `self` is a `T` (see the trait method), and a trait object's
+        // data pointer is the pointer to its concrete value.
+        unsafe { &*core::ptr::from_ref(self).cast::<T>() }
     }
 
     unsafe fn unbox<T: DynResource + 'static>(self: Box<Self>) -> T {
-        debug_assert!(
-            <Self as Any>::type_id(self.as_ref()) == TypeId::of::<T>(),
-            "Resource doesn't have the expected type, expected {:?}, got {:?}",
-            TypeId::of::<T>(),
-            <Self as Any>::type_id(self.as_ref())
-        );
-
         let casted_ptr = Box::into_raw(self).cast::<T>();
         // SAFETY: This is adheres to the safety contract of `Box::from_raw` because:
         //

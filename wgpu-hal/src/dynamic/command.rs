@@ -408,22 +408,21 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         &mut self,
         desc: &RenderPassDescriptor<dyn DynQuerySet, dyn DynTextureView>,
     ) -> Result<(), DeviceError> {
-        let color_attachments = desc
-            .color_attachments
-            .iter()
-            .map(|attachment| {
-                attachment
-                    .as_ref()
-                    .map(|attachment| attachment.expect_downcast())
-            })
-            .collect::<Vec<_>>();
+        // On the stack: a pass has at most `MAX_COLOR_ATTACHMENTS`.
+        let color_attachments: [_; crate::MAX_COLOR_ATTACHMENTS] = core::array::from_fn(|i| {
+            desc.color_attachments
+                .get(i)
+                .and_then(|attachment| attachment.as_ref())
+                .map(|attachment| attachment.expect_downcast())
+        });
+        let color_attachments = &color_attachments[..desc.color_attachments.len()];
 
         let desc: RenderPassDescriptor<<C::A as Api>::QuerySet, <C::A as Api>::TextureView> =
             RenderPassDescriptor {
                 label: desc.label,
                 extent: desc.extent,
                 sample_count: desc.sample_count,
-                color_attachments: &color_attachments,
+                color_attachments,
                 depth_stencil_attachment: desc
                     .depth_stencil_attachment
                     .as_ref()
