@@ -1163,6 +1163,7 @@ impl Global {
     ) -> Result<AdapterId, wgt::RequestAdapterError> {
         let compatible_surface = desc.compatible_surface.map(|id| self.surfaces.get(id));
         let desc = wgt::RequestAdapterOptions {
+            feature_level: desc.feature_level,
             power_preference: desc.power_preference,
             force_fallback_adapter: desc.force_fallback_adapter,
             compatible_surface: compatible_surface.as_deref(),

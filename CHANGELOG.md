@@ -56,6 +56,7 @@ Bottom level categories:
 
   By @ErichDonGubler in [#8764](https://github.com/gfx-rs/wgpu/pull/8764)
 - Added `wgt::Features::CORE_FEATURES_AND_LIMITS`, which is reported only when the adapter supports WebGPU default limits and its downlevel capabilities are WebGPU-compliant. By @sagudev in [#10293](https://github.com/gfx-rs/wgpu/pull/10293).
+- Added `RequestAdapterOptions::feature_level`, WebGPU's `featureLevel`, and `Limits::compatibility_defaults()`, WebGPU's compatibility mode default limits. Only the WebGPU backend honors `FeatureLevel::Compatibility`; the `wgpu-core` backends ignore it, as the specification allows. `RequestAdapterOptions` literals need `feature_level: FeatureLevel::Core` or `..Default::default()` to keep the old behavior. Not yet upstream; towards [#8124](https://github.com/gfx-rs/wgpu/issues/8124).
 
 ## v30.0.2 (2026-11-12)
 

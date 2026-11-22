@@ -214,16 +214,18 @@ impl GPU {
     };
 
     // Check that the feature level string is valid.
-    // `wgpu` does not support compatibility-level adapters. As permitted
-    // by the spec, we always return a core-level adapter.
-    wgpu_types::FeatureLevel::deserialize(IntoDeserializer::<
-      serde::de::value::Error,
-    >::into_deserializer(
-      options.feature_level.as_str()
-    ))
-    .ok()?;
+    // `wgpu-core` does not implement compatibility-level adapters. As
+    // permitted by the spec, it always returns a core-level adapter.
+    let feature_level =
+      wgpu_types::FeatureLevel::deserialize(IntoDeserializer::<
+        serde::de::value::Error,
+      >::into_deserializer(
+        options.feature_level.as_str()
+      ))
+      .ok()?;
 
     let descriptor = wgpu_core::instance::RequestAdapterOptions {
+      feature_level,
       power_preference: options
         .power_preference
         .map(|pp| match pp {
