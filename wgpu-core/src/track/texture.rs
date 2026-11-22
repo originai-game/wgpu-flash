@@ -166,6 +166,17 @@ impl TextureViewBindGroupState {
     pub fn used_textures(&self) -> impl Iterator<Item = &Arc<Texture>> {
         self.views.iter().map(|(v, _)| &v.parent)
     }
+
+    /// The views bound as storage the group writes (`command/settle.rs`).
+    pub fn written(&self) -> impl Iterator<Item = &Arc<TextureView>> {
+        let writes = TextureUses::STORAGE_WRITE_ONLY
+            | TextureUses::STORAGE_READ_WRITE
+            | TextureUses::STORAGE_ATOMIC;
+        self.views
+            .iter()
+            .filter(move |(_, u)| u.intersects(writes))
+            .map(|(v, _)| v)
+    }
 }
 
 /// Container for corresponding simple and complex texture states.
@@ -1016,22 +1027,44 @@ unsafe fn insert_or_barrier_update(
     barriers: &mut Vec<PendingTransition<TextureUses>>,
     ordered_uses_mask: TextureUses,
 ) {
+    let mut start_state = start_state;
     let currently_owned = unsafe { resource_metadata.contains_unchecked(index) };
 
     if !currently_owned {
+        // wgpu-flash: an encoder meets a readable texture in its settled
+        // state (`command/settle.rs`), which live render passes may already
+        // have sampled it in, so its first transition goes in here, inline,
+        // and not ahead of the whole command buffer at submission.
+        let settled = crate::command::settle::texture_uses(
+            unsafe { metadata_provider.get(index) }.desc.usage,
+        );
+        if start_state.is_none() || settled.is_empty() {
+            unsafe {
+                insert(
+                    Some(texture_selector),
+                    start_state,
+                    current_state_set,
+                    resource_metadata,
+                    index,
+                    start_state_provider,
+                    end_state_provider,
+                    metadata_provider,
+                )
+            };
+            return;
+        }
         unsafe {
             insert(
                 Some(texture_selector),
-                start_state,
+                start_state.as_deref_mut(),
                 current_state_set,
                 resource_metadata,
                 index,
-                start_state_provider,
-                end_state_provider,
-                metadata_provider,
+                TextureStateProvider::KnownSingle { state: settled },
+                None,
+                metadata_provider.clone(),
             )
         };
-        return;
     }
 
     let update_state_provider = end_state_provider.unwrap_or_else(|| start_state_provider.clone());

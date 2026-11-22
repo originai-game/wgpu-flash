@@ -18,11 +18,13 @@ mod draw;
 mod encoder;
 mod encoder_command;
 pub mod ffi;
+mod live;
 mod pass;
 mod query;
 mod ray_tracing;
 mod render;
 mod render_command;
+pub(crate) mod settle;
 mod timestamp_writes;
 mod transfer;
 mod transition_resources;
@@ -167,6 +169,10 @@ pub(crate) enum CommandEncoderStatus {
     /// <https://www.w3.org/TR/webgpu/#encoder-state-locked>
     Locked(CommandBufferMutable),
 
+    /// Locked by a live render pass (`live.rs`), which holds the encoder's
+    /// state until it ends.
+    LockedLive,
+
     Consumed,
 
     /// Command recording is complete, and the buffer is ready for submission.
@@ -223,15 +229,21 @@ impl CommandEncoderStatus {
         match self {
             Self::Recording(cmd_buf_data) => {
                 cmd_buf_data.encoder.api.set(EncodingApi::Wgpu);
-                match f() {
-                    Ok(cmd) => cmd_buf_data.commands.push(cmd),
-                    Err(err) => {
-                        self.invalidate(err);
+                // wgpu-flash records nothing: each command goes into the
+                // hal command buffer when it is called.
+                let res = match f() {
+                    Ok(cmd) => {
+                        cmd_buf_data.commands.push(cmd);
+                        CommandEncoder::encode_pending(cmd_buf_data)
                     }
+                    Err(err) => Err(err.into()),
+                };
+                if let Err(err) = res {
+                    self.invalidate(err);
                 }
                 Ok(())
             }
-            Self::Locked(_) => {
+            Self::Locked(_) | Self::LockedLive => {
                 // Invalidate the encoder and do not record anything, but do not
                 // return an immediate validation error.
                 self.invalidate(EncoderStateError::Locked);
@@ -275,7 +287,7 @@ impl CommandEncoderStatus {
                 RecordingGuard { inner: self }.record(f);
                 Ok(())
             }
-            Self::Locked(_) => {
+            Self::Locked(_) | Self::LockedLive => {
                 // Invalidate the encoder and do not record anything, but do not
                 // return an immediate validation error.
                 self.invalidate(EncoderStateError::Locked);
@@ -308,7 +320,7 @@ impl CommandEncoderStatus {
                 inner.encoder.api.set(EncodingApi::Raw);
                 RecordingGuard { inner: self }.record_as_hal_mut(f)
             }
-            Self::Locked(_) => {
+            Self::Locked(_) | Self::LockedLive => {
                 self.invalidate(EncoderStateError::Locked);
                 f(None)
             }
@@ -340,7 +352,7 @@ impl CommandEncoderStatus {
                 *self = st;
                 Err(EncoderStateError::Ended)
             }
-            Self::Locked(_) => Err(self.invalidate(EncoderStateError::Locked)),
+            Self::Locked(_) | Self::LockedLive => Err(self.invalidate(EncoderStateError::Locked)),
             st @ Self::Consumed => {
                 *self = st;
                 Err(EncoderStateError::Ended)
@@ -368,6 +380,7 @@ impl CommandEncoderStatus {
                 *self = Self::Recording(inner);
                 Ok(())
             }
+            Self::LockedLive => unreachable!("a live pass gives its state back itself"),
             st @ Self::Finished(_) => {
                 *self = st;
                 Err(EncoderStateError::Ended)
@@ -394,16 +407,11 @@ impl CommandEncoderStatus {
         // Replace our state with `Consumed`, and return either the inner
         // state or an error, to be transferred to the command buffer.
         match mem::replace(self, Self::Consumed) {
-            Self::Recording(inner) => {
-                // Raw encoding leaves the encoder open in `command_encoder_as_hal_mut`.
-                // Otherwise, nothing should have opened it yet.
-                if inner.encoder.api != EncodingApi::Raw {
-                    assert!(!inner.encoder.is_open);
-                }
-                Self::Finished(inner)
-            }
+            // Commands are encoded as they come (`push_with`), so the
+            // encoder may be open.
+            Self::Recording(inner) => Self::Finished(inner),
             Self::Consumed | Self::Finished(_) => make_error_state(EncoderStateError::Ended),
-            Self::Locked(_) => make_error_state(EncoderStateError::Locked),
+            Self::Locked(_) | Self::LockedLive => make_error_state(EncoderStateError::Locked),
             st @ Self::Error(_) => st,
             Self::Transitioning => unreachable!(),
         }
@@ -883,6 +891,8 @@ pub struct CommandBufferMutable {
     pub(crate) query_set_writes: query::QuerySetWrites,
     /// Query set resolves that had to be deferred to submit time.
     pub(crate) deferred_query_set_resolves: Vec<query::DeferredQuerySetResolve>,
+    /// Debug groups pushed and not yet popped.
+    pub(crate) debug_scope_depth: u32,
 }
 
 impl CommandBufferMutable {
@@ -967,6 +977,7 @@ impl CommandEncoder {
                     indirect_draw_validation_resources:
                         crate::indirect_validation::DrawResources::new(device.clone()),
                     commands: Vec::new(),
+                    debug_scope_depth: 0,
                     query_set_writes: Default::default(),
                     deferred_query_set_resolves: Default::default(),
                     #[cfg(feature = "trace")]
@@ -1104,29 +1115,23 @@ impl CommandEncoder {
         }
     }
 
-    fn encode_commands(
-        device: &Arc<Device>,
+    /// Encodes the commands not encoded yet (the one just pushed) into the
+    /// hal command buffer.
+    pub(crate) fn encode_pending(
         cmd_buf_data: &mut CommandBufferMutable,
     ) -> Result<(), CommandEncoderError> {
-        device.check_is_valid()?;
+        let device = &cmd_buf_data.encoder.device.clone();
         let snatch_guard = device.snatchable_lock.read();
-        let mut debug_scope_depth = 0;
-
-        if cmd_buf_data.encoder.api == EncodingApi::Raw {
-            // Should have panicked on the first call that switched APIs,
-            // but lets be sure.
-            assert!(cmd_buf_data.commands.is_empty());
-        }
+        let mut debug_scope_depth = cmd_buf_data.debug_scope_depth;
 
         let commands = mem::take(&mut cmd_buf_data.commands);
 
         #[cfg(feature = "trace")]
-        if device.trace.lock().is_some() {
-            cmd_buf_data.trace_commands = Some(
+        if let Some(trace) = cmd_buf_data.trace_commands.as_mut() {
+            trace.extend(
                 commands
                     .iter()
-                    .map(crate::device::trace::IntoTrace::to_trace)
-                    .collect(),
+                    .map(crate::device::trace::IntoTrace::to_trace),
             );
         }
 
@@ -1256,24 +1261,67 @@ impl CommandEncoder {
                         transfer::copy_buffer_to_buffer(
                             &mut state, &src, src_offset, &dst, dst_offset, size,
                         )?;
+                        settle::buffer(state.raw_encoder, state.tracker, &dst, &snatch_guard);
                     }
                     ArcCommand::CopyBufferToTexture { src, dst, size } => {
                         transfer::copy_buffer_to_texture(&mut state, &src, &dst, &size)?;
+                        settle::texture(
+                            state.raw_encoder,
+                            state.tracker,
+                            &dst.texture,
+                            Some(copied_level(&dst.texture, dst.mip_level)),
+                            &snatch_guard,
+                        );
                     }
                     ArcCommand::CopyTextureToBuffer { src, dst, size } => {
                         transfer::copy_texture_to_buffer(&mut state, &src, &dst, &size)?;
+                        settle::texture(
+                            state.raw_encoder,
+                            state.tracker,
+                            &src.texture,
+                            Some(copied_level(&src.texture, src.mip_level)),
+                            &snatch_guard,
+                        );
+                        settle::buffer(
+                            state.raw_encoder,
+                            state.tracker,
+                            &dst.buffer,
+                            &snatch_guard,
+                        );
                     }
                     ArcCommand::CopyTextureToTexture { src, dst, size } => {
                         transfer::copy_texture_to_texture(&mut state, &src, &dst, &size)?;
+                        settle::texture(
+                            state.raw_encoder,
+                            state.tracker,
+                            &src.texture,
+                            Some(copied_level(&src.texture, src.mip_level)),
+                            &snatch_guard,
+                        );
+                        settle::texture(
+                            state.raw_encoder,
+                            state.tracker,
+                            &dst.texture,
+                            Some(copied_level(&dst.texture, dst.mip_level)),
+                            &snatch_guard,
+                        );
                     }
                     ArcCommand::ClearBuffer { dst, offset, size } => {
-                        clear::clear_buffer(&mut state, dst, offset, size)?;
+                        clear::clear_buffer(&mut state, dst.clone(), offset, size)?;
+                        settle::buffer(state.raw_encoder, state.tracker, &dst, &snatch_guard);
                     }
                     ArcCommand::ClearTexture {
                         dst,
                         subresource_range,
                     } => {
-                        clear::clear_texture_cmd(&mut state, dst, &subresource_range)?;
+                        clear::clear_texture_cmd(&mut state, dst.clone(), &subresource_range)?;
+                        settle::texture(
+                            state.raw_encoder,
+                            state.tracker,
+                            &dst,
+                            None,
+                            &snatch_guard,
+                        );
                     }
                     ArcCommand::WriteTimestamp {
                         query_set,
@@ -1312,7 +1360,19 @@ impl CommandEncoder {
             }
         }
 
-        if debug_scope_depth > 0 {
+        cmd_buf_data.debug_scope_depth = debug_scope_depth;
+        Ok(())
+    }
+
+    fn encode_commands(
+        device: &Arc<Device>,
+        cmd_buf_data: &mut CommandBufferMutable,
+    ) -> Result<(), CommandEncoderError> {
+        device.check_is_valid()?;
+        // Only a replayed trace leaves commands here.
+        Self::encode_pending(cmd_buf_data)?;
+
+        if cmd_buf_data.debug_scope_depth > 0 {
             Err(CommandEncoderError::DebugGroupError(
                 DebugGroupError::MissingPop,
             ))?;
@@ -1423,7 +1483,13 @@ impl CommandBuffer {
                     trace_commands: _,
                 error,
             }) => Err(error),
-            St::Recording(_) | St::Locked(_) | St::Consumed | St::Transitioning => unreachable!(),
+            St::Recording(_)
+            | St::Locked(_)
+            | St::LockedLive
+            | St::Consumed
+            | St::Transitioning => {
+                unreachable!()
+            }
         }
     }
 }
@@ -2137,5 +2203,14 @@ impl WebGpuError for PassStateError {
     fn webgpu_error_type(&self) -> ErrorType {
         let Self { scope: _, inner } = self;
         inner.webgpu_error_type()
+    }
+}
+
+/// Level `mip` of `texture`, every layer: what a copy into it settles
+/// (`settle.rs`).
+fn copied_level(texture: &crate::resource::Texture, mip: u32) -> wgt::TextureSelector {
+    wgt::TextureSelector {
+        mips: mip..mip + 1,
+        layers: texture.full_range.layers.clone(),
     }
 }

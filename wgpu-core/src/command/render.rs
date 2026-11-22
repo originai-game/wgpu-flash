@@ -1,3 +1,5 @@
+use super::CommandEncoderStatus;
+use alloc::boxed::Box;
 use alloc::{borrow::Cow, sync::Arc, vec::Vec};
 use core::{convert::Infallible, fmt, num::NonZeroU32, ops::Range, str};
 use parking_lot::Mutex;
@@ -315,7 +317,7 @@ pub type RenderBasePass = BasePass<ArcRenderCommand, RenderPassError>;
 /// validity.
 pub struct RenderPass {
     /// All pass data & records is stored here.
-    base: BasePass<ArcRenderCommand, RenderPassError>,
+    pub(super) base: BasePass<ArcRenderCommand, RenderPassError>,
 
     /// Parent command encoder that this pass records commands into.
     ///
@@ -324,16 +326,20 @@ pub struct RenderPass {
     /// See <https://www.w3.org/TR/webgpu/#encoder-state>
     parent: Option<Arc<CommandEncoder>>,
 
-    color_attachments:
+    pub(super) color_attachments:
         ArrayVec<Option<ArcRenderPassColorAttachment>, { hal::MAX_COLOR_ATTACHMENTS }>,
-    depth_stencil_attachment: Option<ResolvedRenderPassDepthStencilAttachment<Arc<TextureView>>>,
-    timestamp_writes: Option<ArcPassTimestampWrites>,
-    occlusion_query_set: Option<Arc<QuerySet>>,
-    multiview_mask: Option<NonZeroU32>,
+    pub(super) depth_stencil_attachment:
+        Option<ResolvedRenderPassDepthStencilAttachment<Arc<TextureView>>>,
+    pub(super) timestamp_writes: Option<ArcPassTimestampWrites>,
+    pub(super) occlusion_query_set: Option<Arc<QuerySet>>,
+    pub(super) multiview_mask: Option<NonZeroU32>,
 
     // Resource binding dedupe state.
     current_bind_groups: BindGroupStateChange,
     current_pipeline: StateChange<id::RenderPipelineId>,
+
+    /// The pass's commands go straight to wgpu-hal (`live.rs`).
+    pub(super) live: Option<Box<super::live::LivePass>>,
 }
 
 impl_resource_type!(RenderPass);
@@ -365,6 +371,7 @@ impl RenderPass {
 
             current_bind_groups: BindGroupStateChange::new(),
             current_pipeline: StateChange::new(),
+            live: None,
         }
     }
 
@@ -379,6 +386,7 @@ impl RenderPass {
             multiview_mask: None,
             current_bind_groups: BindGroupStateChange::new(),
             current_pipeline: StateChange::new(),
+            live: None,
         }
     }
 
@@ -1137,7 +1145,7 @@ impl TextureView {
 const MAX_TOTAL_ATTACHMENTS: usize = hal::MAX_COLOR_ATTACHMENTS + hal::MAX_COLOR_ATTACHMENTS + 1;
 type AttachmentDataVec<T> = ArrayVec<T, MAX_TOTAL_ATTACHMENTS>;
 
-struct RenderPassInfo {
+pub(super) struct RenderPassInfo {
     context: RenderPassContext,
     is_depth_read_only: bool,
     is_stencil_read_only: bool,
@@ -1147,7 +1155,7 @@ struct RenderPassInfo {
 }
 
 impl RenderPassInfo {
-    fn start(
+    pub(super) fn start(
         device: &Arc<Device>,
         hal_label: Option<&str>,
         color_attachments: &[Option<ArcRenderPassColorAttachment>],
@@ -1905,6 +1913,19 @@ impl CommandEncoder {
                     multiview_mask: None,
                 };
                 match fill_arc_desc(desc, &mut arc_desc, &self.device) {
+                    Ok(()) if self.device.indirect_validation.is_none() => {
+                        let mut status = self.data.lock();
+                        let data = super::live::take_locked(&mut status);
+                        let mut pass = RenderPass::new(self.clone(), arc_desc);
+                        match super::live::LivePass::start(&mut pass, data) {
+                            Ok(live) => pass.live = Some(live),
+                            Err((data, err)) => {
+                                *status = CommandEncoderStatus::Locked(data);
+                                pass.base.error = Some(err);
+                            }
+                        }
+                        (pass, None)
+                    }
                     Ok(()) => (RenderPass::new(self, arc_desc), None),
                     Err(err) => (
                         RenderPass::new_invalid(self, &label, err.map_pass_err(scope)),
@@ -2045,6 +2066,21 @@ impl Global {
 
         let cmd_enc = pass.parent.take().ok_or(EncoderStateError::Ended)?;
         let mut cmd_buf_data = cmd_enc.data.lock();
+
+        if let Some(live) = pass.live.take() {
+            let data = live.end();
+            match &*cmd_buf_data {
+                CommandEncoderStatus::LockedLive => {
+                    *cmd_buf_data = CommandEncoderStatus::Recording(data);
+                }
+                // The encoder was invalidated while the pass was open.
+                _ => drop(data),
+            }
+            if let Some(err) = pass.base.error.take() {
+                cmd_buf_data.invalidate(err);
+            }
+            return Ok(());
+        }
 
         cmd_buf_data.unlock_encoder()?;
 
@@ -3471,11 +3507,15 @@ impl Global {
             ));
         }
 
-        base.commands.push(ArcRenderCommand::SetBindGroup {
-            index,
-            num_dynamic_offsets: offsets.len(),
-            bind_group,
-        });
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::SetBindGroup {
+                index,
+                num_dynamic_offsets: offsets.len(),
+                bind_group,
+            },
+        );
 
         Ok(())
     }
@@ -3515,7 +3555,11 @@ impl Global {
         let pipeline = hub.render_pipelines.get(pipeline_id);
         pass_try!(base, scope, pipeline.check_valid());
 
-        base.commands.push(ArcRenderCommand::SetPipeline(pipeline));
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::SetPipeline(pipeline),
+        );
 
         Ok(())
     }
@@ -3543,12 +3587,16 @@ impl Global {
         let scope = PassErrorScope::SetIndexBuffer;
         let base = pass_base!(pass, scope);
 
-        base.commands.push(ArcRenderCommand::SetIndexBuffer {
-            buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
-            index_format,
-            offset,
-            size,
-        });
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::SetIndexBuffer {
+                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                index_format,
+                offset,
+                size,
+            },
+        );
 
         Ok(())
     }
@@ -3585,12 +3633,16 @@ impl Global {
             None
         };
 
-        base.commands.push(ArcRenderCommand::SetVertexBuffer {
-            slot,
-            buffer,
-            offset,
-            size,
-        });
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::SetVertexBuffer {
+                slot,
+                buffer,
+                offset,
+                size,
+            },
+        );
 
         Ok(())
     }
@@ -3680,11 +3732,15 @@ impl Global {
         let scope = PassErrorScope::SetViewport;
         let base = pass_base!(pass, scope);
 
-        base.commands.push(ArcRenderCommand::SetViewport {
-            rect: Rect { x, y, w, h },
-            depth_min,
-            depth_max,
-        });
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::SetViewport {
+                rect: Rect { x, y, w, h },
+                depth_min,
+                depth_max,
+            },
+        );
 
         Ok(())
     }
@@ -3765,11 +3821,15 @@ impl Global {
                 .map(|arr| u32::from_ne_bytes([arr[0], arr[1], arr[2], arr[3]])),
         );
 
-        base.commands.push(ArcRenderCommand::SetImmediate {
-            offset,
-            size_bytes: data.len() as u32,
-            values_offset: Some(values_offset),
-        });
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::SetImmediate {
+                offset,
+                size_bytes: data.len() as u32,
+                values_offset: Some(values_offset),
+            },
+        );
 
         Ok(())
     }
@@ -3801,12 +3861,16 @@ impl Global {
         };
         let base = pass_base!(pass, scope);
 
-        base.commands.push(ArcRenderCommand::Draw {
-            vertex_count,
-            instance_count,
-            first_vertex,
-            first_instance,
-        });
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::Draw {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            },
+        );
 
         Ok(())
     }
@@ -3847,13 +3911,17 @@ impl Global {
         };
         let base = pass_base!(pass, scope);
 
-        base.commands.push(ArcRenderCommand::DrawIndexed {
-            index_count,
-            instance_count,
-            first_index,
-            base_vertex,
-            first_instance,
-        });
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::DrawIndexed {
+                index_count,
+                instance_count,
+                first_index,
+                base_vertex,
+                first_instance,
+            },
+        );
 
         Ok(())
     }
@@ -3894,11 +3962,15 @@ impl Global {
         };
         let base = pass_base!(pass, scope);
 
-        base.commands.push(ArcRenderCommand::DrawMeshTasks {
-            group_count_x,
-            group_count_y,
-            group_count_z,
-        });
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::DrawMeshTasks {
+                group_count_x,
+                group_count_y,
+                group_count_z,
+            },
+        );
         Ok(())
     }
 
@@ -3914,15 +3986,19 @@ impl Global {
         };
         let base = pass_base!(pass, scope);
 
-        base.commands.push(ArcRenderCommand::DrawIndirect {
-            buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
-            offset,
-            count: 1,
-            family: DrawCommandFamily::Draw,
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::DrawIndirect {
+                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                offset,
+                count: 1,
+                family: DrawCommandFamily::Draw,
 
-            vertex_or_index_limit: None,
-            instance_limit: None,
-        });
+                vertex_or_index_limit: None,
+                instance_limit: None,
+            },
+        );
 
         Ok(())
     }
@@ -3952,15 +4028,19 @@ impl Global {
         };
         let base = pass_base!(pass, scope);
 
-        base.commands.push(ArcRenderCommand::DrawIndirect {
-            buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
-            offset,
-            count: 1,
-            family: DrawCommandFamily::DrawIndexed,
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::DrawIndirect {
+                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                offset,
+                count: 1,
+                family: DrawCommandFamily::DrawIndexed,
 
-            vertex_or_index_limit: None,
-            instance_limit: None,
-        });
+                vertex_or_index_limit: None,
+                instance_limit: None,
+            },
+        );
 
         Ok(())
     }
@@ -3990,15 +4070,19 @@ impl Global {
         };
         let base = pass_base!(pass, scope);
 
-        base.commands.push(ArcRenderCommand::DrawIndirect {
-            buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
-            offset,
-            count: 1,
-            family: DrawCommandFamily::DrawMeshTasks,
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::DrawIndirect {
+                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                offset,
+                count: 1,
+                family: DrawCommandFamily::DrawMeshTasks,
 
-            vertex_or_index_limit: None,
-            instance_limit: None,
-        });
+                vertex_or_index_limit: None,
+                instance_limit: None,
+            },
+        );
 
         Ok(())
     }
@@ -4016,15 +4100,19 @@ impl Global {
         };
         let base = pass_base!(pass, scope);
 
-        base.commands.push(ArcRenderCommand::DrawIndirect {
-            buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
-            offset,
-            count,
-            family: DrawCommandFamily::Draw,
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::DrawIndirect {
+                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                offset,
+                count,
+                family: DrawCommandFamily::Draw,
 
-            vertex_or_index_limit: None,
-            instance_limit: None,
-        });
+                vertex_or_index_limit: None,
+                instance_limit: None,
+            },
+        );
 
         Ok(())
     }
@@ -4042,15 +4130,19 @@ impl Global {
         };
         let base = pass_base!(pass, scope);
 
-        base.commands.push(ArcRenderCommand::DrawIndirect {
-            buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
-            offset,
-            count,
-            family: DrawCommandFamily::DrawIndexed,
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::DrawIndirect {
+                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                offset,
+                count,
+                family: DrawCommandFamily::DrawIndexed,
 
-            vertex_or_index_limit: None,
-            instance_limit: None,
-        });
+                vertex_or_index_limit: None,
+                instance_limit: None,
+            },
+        );
 
         Ok(())
     }
@@ -4068,15 +4160,19 @@ impl Global {
         };
         let base = pass_base!(pass, scope);
 
-        base.commands.push(ArcRenderCommand::DrawIndirect {
-            buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
-            offset,
-            count,
-            family: DrawCommandFamily::DrawMeshTasks,
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::DrawIndirect {
+                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                offset,
+                count,
+                family: DrawCommandFamily::DrawMeshTasks,
 
-            vertex_or_index_limit: None,
-            instance_limit: None,
-        });
+                vertex_or_index_limit: None,
+                instance_limit: None,
+            },
+        );
 
         Ok(())
     }
@@ -4176,10 +4272,14 @@ impl Global {
         let bytes = label.as_bytes();
         base.string_data.extend_from_slice(bytes);
 
-        base.commands.push(ArcRenderCommand::PushDebugGroup {
-            color,
-            len: bytes.len(),
-        });
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::PushDebugGroup {
+                color,
+                len: bytes.len(),
+            },
+        );
 
         Ok(())
     }
@@ -4200,7 +4300,7 @@ impl Global {
     pub fn render_pass_pop_debug_group(&self, pass: &mut RenderPass) -> Result<(), PassStateError> {
         let base = pass_base!(pass, PassErrorScope::PopDebugGroup);
 
-        base.commands.push(ArcRenderCommand::PopDebugGroup);
+        super::live::record(&mut pass.live, base, ArcRenderCommand::PopDebugGroup);
 
         Ok(())
     }
@@ -4227,10 +4327,14 @@ impl Global {
         let bytes = label.as_bytes();
         base.string_data.extend_from_slice(bytes);
 
-        base.commands.push(ArcRenderCommand::InsertDebugMarker {
-            color,
-            len: bytes.len(),
-        });
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::InsertDebugMarker {
+                color,
+                len: bytes.len(),
+            },
+        );
 
         Ok(())
     }
@@ -4257,10 +4361,14 @@ impl Global {
         let scope = PassErrorScope::WriteTimestamp;
         let base = pass_base!(pass, scope);
 
-        base.commands.push(ArcRenderCommand::WriteTimestamp {
-            query_set: pass_try!(base, scope, self.resolve_query_set(query_set_id)),
-            query_index,
-        });
+        super::live::record(
+            &mut pass.live,
+            base,
+            ArcRenderCommand::WriteTimestamp {
+                query_set: pass_try!(base, scope, self.resolve_query_set(query_set_id)),
+                query_index,
+            },
+        );
 
         Ok(())
     }
@@ -4311,7 +4419,7 @@ impl Global {
         let scope = PassErrorScope::EndOcclusionQuery;
         let base = pass_base!(pass, scope);
 
-        base.commands.push(ArcRenderCommand::EndOcclusionQuery);
+        super::live::record(&mut pass.live, base, ArcRenderCommand::EndOcclusionQuery);
 
         Ok(())
     }
@@ -4396,7 +4504,11 @@ impl Global {
         for &bundle_id in render_bundle_ids {
             let bundle = pass_try!(base, scope, bundles.get(bundle_id).get());
 
-            base.commands.push(ArcRenderCommand::ExecuteBundle(bundle));
+            super::live::record(
+                &mut pass.live,
+                base,
+                ArcRenderCommand::ExecuteBundle(bundle),
+            );
         }
         pass.current_pipeline.reset();
         pass.current_bind_groups.reset();

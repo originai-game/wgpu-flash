@@ -350,6 +350,9 @@ pub(crate) struct PendingWrites {
     temp_resources: Vec<TempResource>,
     dst_buffers: FastHashMap<TrackerIndex, Arc<Buffer>>,
     dst_textures: FastHashMap<TrackerIndex, Arc<Texture>>,
+    /// Written here and not yet made readable (`settle`).
+    unsettled_buffers: FastHashMap<TrackerIndex, Arc<Buffer>>,
+    unsettled_textures: FastHashMap<TrackerIndex, Arc<Texture>>,
     copied_blas_s: FastHashMap<TrackerIndex, Arc<Blas>>,
     instance_flags: wgt::InstanceFlags,
 }
@@ -365,17 +368,23 @@ impl PendingWrites {
             temp_resources: Vec::new(),
             dst_buffers: FastHashMap::default(),
             dst_textures: FastHashMap::default(),
+            unsettled_buffers: FastHashMap::default(),
+            unsettled_textures: FastHashMap::default(),
             copied_blas_s: FastHashMap::default(),
             instance_flags,
         }
     }
 
     pub fn insert_buffer(&mut self, buffer: &Arc<Buffer>) {
+        self.unsettled_buffers
+            .insert(buffer.tracker_index(), buffer.clone());
         self.dst_buffers
             .insert(buffer.tracker_index(), buffer.clone());
     }
 
     pub fn insert_texture(&mut self, texture: &Arc<Texture>) {
+        self.unsettled_textures
+            .insert(texture.tracker_index(), texture.clone());
         self.dst_textures
             .insert(texture.tracker_index(), texture.clone());
     }
@@ -400,6 +409,59 @@ impl PendingWrites {
     pub fn consume(&mut self, buffer: FlushedStagingBuffer) {
         self.temp_resources
             .push(TempResource::StagingBuffer(buffer));
+    }
+
+    /// Leaves every buffer and texture written here so far readable: in
+    /// all the read states its usage allows (`command/settle.rs`), at the end of the
+    /// writes' command buffer, which runs ahead of everything submitted with
+    /// it. A render pass binds what it reads without a barrier
+    /// (`command/live.rs`), so an upload has to end readable.
+    fn settle(&mut self, device: &Device, snatch_guard: &SnatchGuard) {
+        if !self.is_recording
+            || (self.unsettled_buffers.is_empty() && self.unsettled_textures.is_empty())
+        {
+            return;
+        }
+        let mut trackers = device.trackers.lock();
+        let buffer_barriers = mem::take(&mut self.unsettled_buffers)
+            .into_values()
+            .filter_map(|buffer| {
+                let to = crate::command::settle::buffer_uses(buffer.usage);
+                if to.is_empty() {
+                    return None;
+                }
+                let pending = trackers.buffers.set_single(&buffer, to)?;
+                buffer.raw(snatch_guard)?;
+                Some((buffer, pending))
+            })
+            .collect::<Vec<_>>();
+        let (buffers, pendings): (Vec<_>, Vec<_>) = buffer_barriers.into_iter().unzip();
+        let hal_buffers = pendings
+            .into_iter()
+            .zip(buffers.iter())
+            .map(|(p, b)| p.into_hal(b, snatch_guard))
+            .collect::<Vec<_>>();
+        let mut hal_textures = Vec::new();
+        let textures = mem::take(&mut self.unsettled_textures);
+        for texture in textures.values() {
+            let to = crate::command::settle::texture_uses(texture.desc.usage);
+            let Ok(raw) = texture.try_raw(snatch_guard) else {
+                continue;
+            };
+            if to.is_empty() {
+                continue;
+            }
+            hal_textures.extend(
+                trackers
+                    .textures
+                    .set_single(texture, texture.full_range.clone(), to)
+                    .map(|pending| pending.into_hal(raw)),
+            );
+        }
+        unsafe {
+            self.command_encoder.transition_buffers(&hal_buffers);
+            self.command_encoder.transition_textures(&hal_textures);
+        }
     }
 
     fn pre_submit(
@@ -1218,6 +1280,12 @@ impl Queue {
             .allocate_submission(snatch_guard)
             .map_err(|(index, e)| (index, e.into()))?;
         let submit_index = submission.index;
+
+        // Uploads end readable before the command buffers are merged into
+        // the device's states.
+        self.pending_writes
+            .lock()
+            .settle(&self.device, &submission.snatch_guard);
 
         let res = 'error: {
             let mut used_surface_textures = track::TextureUsageScope::default();

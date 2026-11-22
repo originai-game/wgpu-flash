@@ -650,6 +650,12 @@ pub(crate) struct Tracker {
     pub render_pipelines: StatelessTracker<pipeline::RenderPipeline>,
     pub bundles: StatelessTracker<command::RenderBundle>,
     pub query_sets: QuerySetTracker,
+    /// Buffers live render passes drew from (`command/live.rs`), kept alive
+    /// until the submission is done; they are not tracked.
+    pub keep_alive: Vec<Arc<resource::Buffer>>,
+    /// A live render pass ran here: what it bound is not tracked, so the
+    /// submission counts as using every buffer and texture (`life.rs`).
+    pub live: bool,
 }
 
 impl Tracker {
@@ -668,6 +674,8 @@ impl Tracker {
             render_pipelines: StatelessTracker::new(),
             bundles: StatelessTracker::new(),
             query_sets: QuerySetTracker::new(),
+            keep_alive: Vec::new(),
+            live: false,
         }
     }
 

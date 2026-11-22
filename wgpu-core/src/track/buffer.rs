@@ -66,6 +66,14 @@ impl BufferBindGroupState {
     pub fn insert_single(&mut self, buffer: Arc<Buffer>, state: BufferUses) {
         self.buffers.push((buffer, state));
     }
+
+    /// The buffers bound as storage the group writes (`command/settle.rs`).
+    pub fn written(&self) -> impl Iterator<Item = &Arc<Buffer>> {
+        self.buffers
+            .iter()
+            .filter(|(_, s)| s.contains(BufferUses::STORAGE_READ_WRITE))
+            .map(|(b, _)| b)
+    }
 }
 
 /// Stores all buffer state within a single usage scope.
@@ -498,18 +506,35 @@ impl BufferTracker {
         let currently_owned = unsafe { self.metadata.contains_unchecked(index) };
 
         if !currently_owned {
+            // wgpu-flash: met in its settled state (see the texture tracker's
+            // `insert_or_barrier_update`), so the first barrier is inline.
+            let settled =
+                crate::command::settle::buffer_uses(unsafe { metadata_provider.get(index) }.usage);
+            if settled.is_empty() {
+                unsafe {
+                    insert(
+                        Some(&mut self.start),
+                        &mut self.end,
+                        &mut self.metadata,
+                        index,
+                        start_state_provider,
+                        end_state_provider,
+                        metadata_provider,
+                    )
+                };
+                return;
+            }
             unsafe {
                 insert(
                     Some(&mut self.start),
                     &mut self.end,
                     &mut self.metadata,
                     index,
-                    start_state_provider,
-                    end_state_provider,
-                    metadata_provider,
+                    BufferStateProvider::Direct { state: settled },
+                    None,
+                    metadata_provider.clone(),
                 )
             };
-            return;
         }
 
         let update_state_provider =

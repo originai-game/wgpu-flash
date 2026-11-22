@@ -773,6 +773,9 @@ pub(super) fn encode_compute_pass(
         state.pass.base.raw_encoder.begin_compute_pass(&hal_desc);
     }
 
+    // The groups that write storage, settled when the pass ends (settle.rs).
+    let mut written = Vec::<Arc<crate::binding_model::BindGroup>>::new();
+
     for command in base.commands.drain(..) {
         match command {
             ArcComputeCommand::SetBindGroup {
@@ -781,6 +784,11 @@ pub(super) fn encode_compute_pass(
                 bind_group,
             } => {
                 let scope = PassErrorScope::SetBindGroup;
+                if let Some(group) = bind_group.as_ref().filter(|g| super::settle::writes(g)) {
+                    if !written.iter().any(|w| Arc::ptr_eq(w, group)) {
+                        written.push(group.clone());
+                    }
+                }
                 pass::set_bind_group::<ComputePassErrorInner>(
                     &mut state.pass,
                     device,
@@ -901,6 +909,14 @@ pub(super) fn encode_compute_pass(
 
     unsafe {
         state.pass.base.raw_encoder.end_compute_pass();
+    }
+    for group in &written {
+        super::settle::group(
+            state.pass.base.raw_encoder,
+            state.pass.base.tracker,
+            group,
+            state.pass.base.snatch_guard,
+        );
     }
 
     Ok(())

@@ -143,6 +143,7 @@ impl<T: Clone> ResourceMetadata<T> {
 ///
 /// This is used to abstract over the various places
 /// trackers can get new resource metadata from.
+#[derive(Clone)]
 pub(super) enum ResourceMetadataProvider<'a, T: Clone> {
     /// Comes directly from explicit values.
     Direct { resource: &'a T },

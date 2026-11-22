@@ -65,7 +65,7 @@ impl ActiveSubmission {
             // in the pending buffer list. If it came from a user command encoder,
             // it is in the tracker.
 
-            if encoder.trackers.buffers.contains(buffer) {
+            if encoder.trackers.live || encoder.trackers.buffers.contains(buffer) {
                 return true;
             }
 
@@ -90,7 +90,7 @@ impl ActiveSubmission {
             // in the pending buffer list. If it came from a user command encoder,
             // it is in the tracker.
 
-            if encoder.trackers.textures.contains(texture) {
+            if encoder.trackers.live || encoder.trackers.textures.contains(texture) {
                 return true;
             }
 
