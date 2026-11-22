@@ -1121,6 +1121,9 @@ impl CommandEncoder {
         cmd_buf_data: &mut CommandBufferMutable,
     ) -> Result<(), CommandEncoderError> {
         let device = &cmd_buf_data.encoder.device.clone();
+        // A destroyed or lost device encodes nothing: its commands are
+        // no-ops, and its hal objects must not be used.
+        device.check_is_valid()?;
         let snatch_guard = device.snatchable_lock.read();
         let mut debug_scope_depth = cmd_buf_data.debug_scope_depth;
 

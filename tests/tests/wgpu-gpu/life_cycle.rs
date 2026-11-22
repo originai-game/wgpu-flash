@@ -474,6 +474,9 @@ static BUFFER_DESTROY_AFTER_SUBMIT: GpuTestConfiguration = GpuTestConfiguration:
 
 fn test_texture_destroy_before_submit(ctx: &TestingContext, usage: UsageKind) {
     if matches!(usage, UsageKind::Direct) {
+        // wgpu-flash encodes a copy when it is called, so the copy itself is
+        // valid here: what is tested is only that submitting it after its
+        // textures were destroyed fails.
         let descriptor = wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -485,7 +488,7 @@ fn test_texture_destroy_before_submit(ctx: &TestingContext, usage: UsageKind) {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Snorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
         };
