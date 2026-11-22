@@ -89,6 +89,11 @@ mod webgpu_impl {
 
     #[doc(hidden)]
     pub const WEBGPU_FEATURE_PRIMITIVE_INDEX: u64 = 1 << 17;
+
+    // Upstream (#10293) puts this at `1 << 0` and renumbers every other feature; this fork
+    // appends it instead, so that no existing bit moves within the v30 release line.
+    #[doc(hidden)]
+    pub const WEBGPU_FEATURE_CORE_FEATURES_AND_LIMITS: u64 = 1 << 18;
 }
 
 macro_rules! bitflags_array_impl {
@@ -1506,6 +1511,13 @@ bitflags_array! {
     #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Hash)]
     pub struct FeaturesWebGPU features_webgpu {
         // API:
+
+        /// Core features and limits that are guaranteed to be supported by all WebGPU specification-compliant adapters.
+        /// This feature is always enabled on adapters for which [`crate::DownlevelCapabilities::is_webgpu_compliant`] returns `true`.
+        ///
+        /// This is a web and native feature.
+        #[name("core-features-and-limits")]
+        const CORE_FEATURES_AND_LIMITS = WEBGPU_FEATURE_CORE_FEATURES_AND_LIMITS;
 
         /// By default, polygon depth is clipped to 0-1 range before/during rasterization.
         /// Anything outside of that range is rejected, and respective fragments are not touched.
