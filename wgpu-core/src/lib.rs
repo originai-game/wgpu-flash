@@ -170,34 +170,32 @@ const DOWNLEVEL_ERROR_MESSAGE: &str = concat!(
     "to get a listing of the features the current platform supports."
 );
 
-#[cfg(feature = "api_log_info")]
+// API and resource logging is compiled out: `api_log!` sat on every call
+// (gfx-rs/wgpu#6046). The arguments still type-check.
 macro_rules! api_log {
-    ($($arg:tt)+) => (log::info!($($arg)+))
+    ($($arg:tt)+) => {
+        if false {
+            let _ = format_args!($($arg)+);
+        }
+    };
 }
-#[cfg(not(feature = "api_log_info"))]
-macro_rules! api_log {
-    ($($arg:tt)+) => (log::trace!($($arg)+))
-}
-
-#[cfg(feature = "api_log_info")]
 macro_rules! api_log_debug {
-    ($($arg:tt)+) => (log::info!($($arg)+))
-}
-#[cfg(not(feature = "api_log_info"))]
-macro_rules! api_log_debug {
-    ($($arg:tt)+) => (log::debug!($($arg)+))
+    ($($arg:tt)+) => {
+        if false {
+            let _ = format_args!($($arg)+);
+        }
+    };
 }
 
 pub(crate) use api_log;
 pub(crate) use api_log_debug;
 
-#[cfg(feature = "resource_log_info")]
 macro_rules! resource_log {
-    ($($arg:tt)+) => (log::info!($($arg)+))
-}
-#[cfg(not(feature = "resource_log_info"))]
-macro_rules! resource_log {
-    ($($arg:tt)+) => (log::trace!($($arg)+))
+    ($($arg:tt)+) => {
+        if false {
+            let _ = format_args!($($arg)+);
+        }
+    };
 }
 pub(crate) use resource_log;
 

@@ -263,14 +263,15 @@ impl InstanceFlags {
     /// Infer decent defaults from the build type.
     ///
     /// If `cfg!(debug_assertions)` is true, then this returns [`Self::debugging()`].
-    /// Otherwise, it returns [`Self::empty()`].
+    /// Otherwise, it returns [`Self::VALIDATION_INDIRECT_CALL`] and
+    /// [`Self::DISCARD_HAL_LABELS`]: release builds pass no labels to the backend.
     #[must_use]
     pub fn from_build_config() -> Self {
         if cfg!(debug_assertions) {
             return InstanceFlags::debugging();
         }
 
-        InstanceFlags::VALIDATION_INDIRECT_CALL
+        InstanceFlags::VALIDATION_INDIRECT_CALL | InstanceFlags::DISCARD_HAL_LABELS
     }
 
     /// Derive defaults from environment variables. See [`Self::with_env()`] for more information.
