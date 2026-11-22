@@ -26,8 +26,10 @@ impl Global {
         // Lock command encoder for recording
         let cmd_enc = hub.command_encoders.get(command_encoder_id);
         let mut cmd_buf_data = cmd_enc.data.lock();
-        let snatch_guard = cmd_enc.device.snatchable_lock.read();
         cmd_buf_data.push_with(|| -> Result<_, TransitionResourcesError> {
+            // Held only while the command is built: `push_with` encodes it
+            // right after, under a guard of its own.
+            let snatch_guard = cmd_enc.device.snatchable_lock.read();
             Ok(ArcCommand::TransitionResources {
                 buffer_transitions: buffer_transitions
                     .map(|t| {
