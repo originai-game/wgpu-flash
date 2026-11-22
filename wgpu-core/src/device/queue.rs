@@ -29,7 +29,6 @@ use crate::{
     global::Global,
     hal_label,
     id::{self, BlasId, QueueId},
-    init_tracker::{has_copy_partial_init_tracker_coverage, TextureInitRange},
     lock::{rank, Mutex, MutexGuard, RwLock, RwLockWriteGuard},
     ray_tracing::{BlasCompactReadyPendingClosure, CompactBlasError},
     resource::{
@@ -118,7 +117,7 @@ impl Queue {
         self.life_tracker.lock()
     }
 
-    /// Ensure the surface texture is in the PRESENT state, clearing it if it was never rendered to.
+    /// Ensure the surface texture is in the PRESENT state.
     /// Submits any necessary work to the GPU before the HAL present call.
     ///
     /// See <https://github.com/gfx-rs/wgpu/issues/6748>
@@ -132,47 +131,10 @@ impl Queue {
             .map_err(|(_index, e)| e)?;
         let device = &self.device;
 
-        // If the texture is uninitialized it needs to be cleared before presenting
-        let needs_clear = {
-            let status = texture.initialization_status.read();
-            status
-                .mips
-                .first()
-                .is_some_and(|mip| mip.check(0..1).is_some())
-        };
-
         let mut pending_writes = self.pending_writes.lock();
-
-        if needs_clear {
-            // After encoding the clear operation, we must not return without
-            // adding the texture to `pending_writes`.
-            let encoder = pending_writes.activate();
-            let mut trackers = device.trackers.lock();
-            crate::command::clear_texture(
-                texture,
-                TextureInitRange {
-                    mip_range: 0..1,
-                    layer_range: 0..1,
-                },
-                encoder,
-                &mut trackers.textures,
-                &device.alignments,
-                device.zero_buffer.as_ref(),
-                &submission.snatch_guard,
-                device.instance_flags,
-            )
-            .map_err(|e| match e {
-                ClearError::Device(e) => e,
-                _ => DeviceError::Lost,
-            })?;
-            texture.initialization_status.write().mips[0].drain(0..1);
-        }
 
         // Transition the texture to PRESENT in the device tracker.
         // If it's already in PRESENT, this produces no barriers and we can skip the submission.
-        //
-        // This has to be after any clear_texture call because clear_texture modifies the tracker state internally.
-        // Computing transitions afterward ensures they reflect the actual current state.
         let pending = {
             let mut trackers = device.trackers.lock();
             let pending: Vec<track::PendingTransition<wgt::TextureUses>> = trackers
@@ -187,12 +149,6 @@ impl Queue {
         };
 
         if pending.is_empty() {
-            // This assert checks that we don't return here if we encoded a
-            // clear operation for the texture, which would be a problem since
-            // we haven't done anything yet to ensure it stays alive. If we
-            // cleared the texture, then we must have produced a barrier to put
-            // it in PRESENT state, so `pending` will not be empty.
-            debug_assert!(!needs_clear);
             return Ok(());
         }
 
@@ -838,15 +794,6 @@ impl Queue {
 
         pending_writes.insert_buffer(&buffer);
 
-        // Ensure the overwritten bytes are marked as initialized so
-        // they don't need to be nulled prior to mapping or binding.
-        {
-            buffer
-                .initialization_status
-                .write()
-                .drain(buffer_offset..(buffer_offset + staging_buffer.size.get()));
-        }
-
         Ok(())
     }
 
@@ -923,49 +870,6 @@ impl Queue {
 
         let mut pending_writes = self.pending_writes.lock();
         let encoder = pending_writes.activate();
-
-        // If the copy does not fully cover the layers, we need to initialize to
-        // zero *first* as we don't keep track of partial texture layer inits.
-        //
-        // Strictly speaking we only need to clear the areas of a layer
-        // untouched, but this would get increasingly messy.
-        let init_layer_range = if dst.desc.dimension == wgt::TextureDimension::D3 {
-            // volume textures don't have a layer range as array volumes aren't supported
-            0..1
-        } else {
-            destination.origin.z..destination.origin.z + size.depth_or_array_layers
-        };
-        let mut dst_initialization_status = dst.initialization_status.write();
-        if dst_initialization_status.mips[destination.mip_level as usize]
-            .check(init_layer_range.clone())
-            .is_some()
-        {
-            if has_copy_partial_init_tracker_coverage(size, &destination, &dst.desc) {
-                for layer_range in dst_initialization_status.mips[destination.mip_level as usize]
-                    .drain(init_layer_range)
-                    .collect::<Vec<core::ops::Range<u32>>>()
-                {
-                    let mut trackers = self.device.trackers.lock();
-                    crate::command::clear_texture(
-                        &dst,
-                        TextureInitRange {
-                            mip_range: destination.mip_level..(destination.mip_level + 1),
-                            layer_range,
-                        },
-                        encoder,
-                        &mut trackers.textures,
-                        &self.device.alignments,
-                        self.device.zero_buffer.as_ref(),
-                        &snatch_guard,
-                        self.device.instance_flags,
-                    )
-                    .map_err(QueueWriteError::from)?;
-                }
-            } else {
-                dst_initialization_status.mips[destination.mip_level as usize]
-                    .drain(init_layer_range);
-            }
-        }
 
         let (block_width, block_height) = dst.desc.format.block_dimensions();
         let width_in_blocks = size.width / block_width;
@@ -1185,49 +1089,6 @@ impl Queue {
 
         let mut pending_writes = self.pending_writes.lock();
         let encoder = pending_writes.activate();
-
-        // If the copy does not fully cover the layers, we need to initialize to
-        // zero *first* as we don't keep track of partial texture layer inits.
-        //
-        // Strictly speaking we only need to clear the areas of a layer
-        // untouched, but this would get increasingly messy.
-        let init_layer_range = if dst.desc.dimension == wgt::TextureDimension::D3 {
-            // volume textures don't have a layer range as array volumes aren't supported
-            0..1
-        } else {
-            destination.origin.z..destination.origin.z + size.depth_or_array_layers
-        };
-        let mut dst_initialization_status = dst.initialization_status.write();
-        if dst_initialization_status.mips[destination.mip_level as usize]
-            .check(init_layer_range.clone())
-            .is_some()
-        {
-            if has_copy_partial_init_tracker_coverage(&size, &destination, &dst.desc) {
-                for layer_range in dst_initialization_status.mips[destination.mip_level as usize]
-                    .drain(init_layer_range)
-                    .collect::<Vec<core::ops::Range<u32>>>()
-                {
-                    let mut trackers = self.device.trackers.lock();
-                    crate::command::clear_texture(
-                        &dst,
-                        TextureInitRange {
-                            mip_range: destination.mip_level..(destination.mip_level + 1),
-                            layer_range,
-                        },
-                        encoder,
-                        &mut trackers.textures,
-                        &self.device.alignments,
-                        self.device.zero_buffer.as_ref(),
-                        &self.device.snatchable_lock.read(),
-                        self.device.instance_flags,
-                    )
-                    .map_err(QueueWriteError::from)?;
-                }
-            } else {
-                dst_initialization_status.mips[destination.mip_level as usize]
-                    .drain(init_layer_range);
-            }
-        }
 
         let snatch_guard = self.device.snatchable_lock.read();
         let dst_raw = dst.try_raw(&snatch_guard)?;
@@ -1455,19 +1316,6 @@ impl Queue {
 
                         //Note: locking the trackers has to be done after the storages
                         let mut trackers = self.device.trackers.lock();
-                        if let Err(e) =
-                            baked.initialize_buffer_memory(&mut trackers, &submission.snatch_guard)
-                        {
-                            break 'error Err(e.into());
-                        }
-                        if let Err(e) = baked.initialize_texture_memory(
-                            &mut trackers,
-                            &self.device,
-                            &submission.snatch_guard,
-                        ) {
-                            break 'error Err(e.into());
-                        }
-
                         //Note: stateless trackers are not merged:
                         // device already knows these resources exist.
                         CommandEncoder::insert_barriers_from_device_tracker(

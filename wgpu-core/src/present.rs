@@ -236,7 +236,6 @@ impl Surface {
                     resource::TextureClearMode::Surface {
                         clear_view: ManuallyDrop::new(clear_view),
                     },
-                    true,
                 );
 
                 let texture = Arc::new(texture);

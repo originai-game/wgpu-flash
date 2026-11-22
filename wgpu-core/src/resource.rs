@@ -23,7 +23,6 @@ use crate::{
         DeviceMismatch, HostMap, MissingDownlevelFlags, MissingFeatures,
     },
     hal_label,
-    init_tracker::{BufferInitTracker, TextureInitTracker},
     lock::{rank, Mutex, RwLock},
     ray_tracing::{BlasCompactReadyPendingClosure, BlasPrepareCompactError},
     resource_log,
@@ -510,7 +509,6 @@ pub struct Buffer {
     pub(crate) device: Arc<Device>,
     pub(crate) usage: wgt::BufferUsages,
     pub(crate) size: wgt::BufferAddress,
-    pub(crate) initialization_status: RwLock<BufferInitTracker>,
     /// The `label` from the descriptor used to create the resource.
     pub(crate) label: String,
     pub(crate) tracking_data: TrackingData,
@@ -1429,7 +1427,6 @@ pub struct Texture {
     pub(crate) desc: wgt::TextureDescriptor<String, Vec<wgt::TextureFormat>>,
     pub(crate) _hal_usage: wgt::TextureUses,
     pub(crate) format_features: wgt::TextureFormatFeatures,
-    pub(crate) initialization_status: RwLock<TextureInitTracker>,
     pub(crate) full_range: TextureSelector,
     pub(crate) tracking_data: TrackingData,
     pub(crate) clear_mode: RwLock<TextureClearMode>,
@@ -1446,7 +1443,6 @@ impl Texture {
         desc: &TextureDescriptor,
         format_features: wgt::TextureFormatFeatures,
         clear_mode: TextureClearMode,
-        init: bool,
     ) -> Self {
         Texture {
             inner: Snatchable2::new(inner),
@@ -1454,14 +1450,6 @@ impl Texture {
             desc: desc.map_label(|label| label.to_string()),
             _hal_usage: hal_usage,
             format_features,
-            initialization_status: RwLock::new(
-                rank::TEXTURE_INITIALIZATION_STATUS,
-                if init {
-                    TextureInitTracker::new(desc.mip_level_count, desc.array_layer_count())
-                } else {
-                    TextureInitTracker::new(desc.mip_level_count, 0)
-                },
-            ),
             full_range: TextureSelector {
                 mips: 0..desc.mip_level_count,
                 layers: 0..desc.array_layer_count(),
@@ -1483,10 +1471,6 @@ impl Texture {
                 allowed_usages: wgt::TextureUsages::empty(),
                 flags: wgt::TextureFormatFeatureFlags::empty(),
             },
-            initialization_status: RwLock::new(
-                rank::TEXTURE_INITIALIZATION_STATUS,
-                TextureInitTracker::new(0, 0),
-            ),
             full_range: TextureSelector {
                 mips: 0..desc.mip_level_count,
                 layers: 0..desc.array_layer_count(),

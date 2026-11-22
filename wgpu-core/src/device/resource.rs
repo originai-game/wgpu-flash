@@ -17,8 +17,7 @@ use arrayvec::ArrayVec;
 use bitflags::Flags;
 use smallvec::SmallVec;
 use wgt::{
-    math::align_to, DeviceLostReason, TextureFormat, TextureSampleType, TextureSelector,
-    TextureViewDimension,
+    DeviceLostReason, TextureFormat, TextureSampleType, TextureSelector, TextureViewDimension,
 };
 
 #[cfg(feature = "trace")]
@@ -37,10 +36,6 @@ use crate::{
         RenderPassContext,
     },
     hal_label,
-    init_tracker::{
-        BufferInitTracker, BufferInitTrackerAction, MemoryInitKind, TextureInitRange,
-        TextureInitTrackerAction,
-    },
     instance::{Adapter, RequestDeviceError},
     lock::{rank, Mutex, RwLock},
     pipeline::{self, ColorStateError},
@@ -1125,10 +1120,6 @@ impl Device {
             device: self.clone(),
             usage: desc.usage,
             size: desc.size,
-            initialization_status: RwLock::new(
-                rank::BUFFER_INITIALIZATION_STATUS,
-                BufferInitTracker::new(aligned_size),
-            ),
             map_state: Mutex::new(rank::BUFFER_MAP_STATE, resource::BufferMapState::Idle),
             destroyed_while_mapped: OnceCellOrLock::new(),
             label: desc.label.to_string(),
@@ -1140,7 +1131,52 @@ impl Device {
 
         let buffer = Arc::new(buffer);
 
+        // Buffers start zeroed, as WebGPU requires; nothing tracks their
+        // initialization after this.
         let buffer_use = if !desc.mapped_at_creation {
+            let snatch_guard: SnatchGuard = self.snatchable_lock.read();
+            let raw = buffer.raw(&snatch_guard).unwrap();
+            if desc
+                .usage
+                .intersects(wgt::BufferUsages::MAP_READ | wgt::BufferUsages::MAP_WRITE)
+            {
+                // Host-visible: zeroed through a mapping, here.
+                unsafe {
+                    let mapping = self
+                        .raw()
+                        .map_buffer(raw, 0..aligned_size)
+                        .map_err(|e| self.handle_hal_error(e))?;
+                    core::ptr::write_bytes(mapping.ptr.as_ptr(), 0, aligned_size as usize);
+                    if !mapping.is_coherent {
+                        #[allow(clippy::single_range_in_vec_init)]
+                        self.raw().flush_mapped_ranges(raw, &[0..aligned_size]);
+                    }
+                    self.raw().unmap_buffer(raw);
+                }
+            } else if let Some(queue) = self.get_queue() {
+                // Zeroed by a clear in the queue's pending writes, which run
+                // ahead of every command buffer that can use the buffer.
+                let mut pending_writes = queue.pending_writes.lock();
+                let encoder = pending_writes.activate();
+                unsafe {
+                    encoder.transition_buffers(&[hal::BufferBarrier {
+                        buffer: raw,
+                        usage: hal::StateTransition {
+                            from: wgt::BufferUses::empty(),
+                            to: wgt::BufferUses::COPY_DST,
+                        },
+                    }]);
+                    encoder.clear_buffer(raw, 0..aligned_size);
+                }
+                pending_writes.insert_buffer(&buffer);
+                drop(snatch_guard);
+                self.trackers
+                    .lock()
+                    .buffers
+                    .insert_single(&buffer, wgt::BufferUses::COPY_DST);
+                drop(pending_writes);
+                return Ok(buffer);
+            }
             wgt::BufferUses::empty()
         } else if desc.usage.contains(wgt::BufferUsages::MAP_WRITE) {
             // buffer is mappable, so we are just doing that at start
@@ -1152,7 +1188,9 @@ impl Device {
                 }
             } else {
                 let snatch_guard: SnatchGuard = self.snatchable_lock.read();
-                map_buffer(&buffer, 0, map_size, HostMap::Write, &snatch_guard)?
+                let mapping = map_buffer(&buffer, 0, map_size, HostMap::Write, &snatch_guard)?;
+                unsafe { core::ptr::write_bytes(mapping.ptr.as_ptr(), 0, map_size as usize) };
+                mapping
             };
             *buffer.map_state.lock() = resource::BufferMapState::Active {
                 mapping,
@@ -1164,10 +1202,7 @@ impl Device {
             let mut staging_buffer =
                 StagingBuffer::new(self, wgt::BufferSize::new(aligned_size).unwrap())?;
 
-            // Zero initialize memory and then mark the buffer as initialized
-            // (it's guaranteed that this is the case by the time the buffer is usable)
             staging_buffer.write_zeros();
-            buffer.initialization_status.write().drain(0..aligned_size);
 
             *buffer.map_state.lock() = resource::BufferMapState::Init { staging_buffer };
             wgt::BufferUses::COPY_DST
@@ -1261,7 +1296,6 @@ impl Device {
             desc,
             format_features,
             resource::TextureClearMode::None,
-            false,
         );
 
         let texture = Arc::new(texture);
@@ -1323,10 +1357,6 @@ impl Device {
             device: self.clone(),
             usage: desc.usage,
             size: desc.size,
-            initialization_status: RwLock::new(
-                rank::BUFFER_INITIALIZATION_STATUS,
-                BufferInitTracker::new(0),
-            ),
             map_state: Mutex::new(rank::BUFFER_MAP_STATE, resource::BufferMapState::Idle),
             destroyed_while_mapped: OnceCellOrLock::new(),
             label: desc.label.to_string(),
@@ -1738,15 +1768,53 @@ impl Device {
             desc,
             format_features,
             clear_mode,
-            true,
         );
 
         let texture = Arc::new(texture);
 
-        self.trackers
-            .lock()
-            .textures
-            .insert_single(&texture, wgt::TextureUses::UNINITIALIZED);
+        // Textures start zeroed, as WebGPU requires, by a clear in the queue's
+        // pending writes, which run ahead of every command buffer that can use
+        // the texture; nothing tracks their initialization after this.
+        // Transient attachments live only within a pass.
+        let queue = self.get_queue().filter(|_| {
+            !desc
+                .usage
+                .contains(wgt::TextureUsages::TRANSIENT_ATTACHMENT)
+                && !matches!(*texture.clear_mode.read(), resource::TextureClearMode::None)
+        });
+        if let Some(queue) = queue {
+            let snatch_guard = self.snatchable_lock.read();
+            let mut pending_writes = queue.pending_writes.lock();
+            let encoder = pending_writes.activate();
+            let mut trackers = self.trackers.lock();
+            trackers
+                .textures
+                .insert_single(&texture, wgt::TextureUses::UNINITIALIZED);
+            command::clear_texture(
+                &texture,
+                command::TextureInitRange {
+                    mip_range: 0..desc.mip_level_count,
+                    layer_range: 0..desc.array_layer_count(),
+                },
+                encoder,
+                &mut trackers.textures,
+                &self.alignments,
+                self.zero_buffer.as_ref(),
+                &snatch_guard,
+                self.instance_flags,
+            )
+            .map_err(|e| match e {
+                command::ClearError::Device(e) => e,
+                _ => DeviceError::Lost,
+            })?;
+            drop(trackers);
+            pending_writes.insert_texture(&texture);
+        } else {
+            self.trackers
+                .lock()
+                .textures
+                .insert_single(&texture, wgt::TextureUses::UNINITIALIZED);
+        }
 
         Ok(texture)
     }
@@ -2985,7 +3053,6 @@ impl Device {
         bb: &'a binding_model::ResolvedBufferBinding,
         binding: u32,
         decl: &wgt::BindGroupLayoutEntry,
-        buffer_init_actions: &mut Vec<BufferInitTrackerAction>,
         dynamic_binding_info: &mut Vec<binding_model::BindGroupDynamicBindingData>,
         late_buffer_binding_sizes: &mut FastHashMap<u32, wgt::BufferSize>,
         used: &mut BindGroupStates,
@@ -3102,30 +3169,6 @@ impl Device {
         // which should always be a multiple of `COPY_BUFFER_ALIGNMENT`.
         assert_eq!(bb.offset % wgt::COPY_BUFFER_ALIGNMENT, 0);
 
-        let init_range = if dynamic {
-            // We don't know what part of the buffer will be bound, so require that it
-            // is fully initialized.
-            0..buffer.size
-        } else {
-            // `wgpu_hal` only restricts shader access to bound buffer regions with
-            // a certain resolution. For the sake of lazy initialization, round up
-            // the size of the bound range to reflect how much of the buffer is
-            // actually going to be visible to the shader.
-            let bounds_check_alignment = binding_model::buffer_binding_type_bounds_check_alignment(
-                &self.alignments,
-                binding_ty,
-            );
-            let visible_size = align_to(bind_size, bounds_check_alignment);
-
-            bb.offset..bb.offset + visible_size
-        };
-
-        buffer_init_actions.extend(buffer.initialization_status.read().create_action(
-            buffer,
-            init_range,
-            MemoryInitKind::NeedsInitializedMemory,
-        ));
-
         Ok(bb)
     }
 
@@ -3184,7 +3227,6 @@ impl Device {
         decl: &wgt::BindGroupLayoutEntry,
         view: &'a Arc<TextureView>,
         used: &mut BindGroupStates,
-        texture_init_actions: &mut Vec<TextureInitTrackerAction>,
         snatch_guard: &'a SnatchGuard<'a>,
     ) -> Result<hal::TextureBinding<'a, dyn hal::DynTextureView>, CreateBindGroupError> {
         view.same_device(self)?;
@@ -3197,20 +3239,6 @@ impl Device {
         )?;
 
         used.views.insert_single(view.clone(), internal_use);
-
-        let texture = &view.parent;
-
-        texture_init_actions.push(TextureInitTrackerAction {
-            texture: texture.clone(),
-            range: TextureInitRange {
-                mip_range: view.desc.range.mip_range(texture.desc.mip_level_count),
-                layer_range: view
-                    .desc
-                    .range
-                    .layer_range(texture.desc.array_layer_count()),
-            },
-            kind: MemoryInitKind::NeedsInitializedMemory,
-        });
 
         Ok(hal::TextureBinding {
             view: view.try_raw(snatch_guard)?,
@@ -3399,8 +3427,6 @@ impl Device {
         // fill out the descriptors
         let mut used = BindGroupStates::new();
 
-        let mut buffer_init_actions = Vec::new();
-        let mut texture_init_actions = Vec::new();
         let mut hal_entries = Vec::with_capacity(desc.entries.len());
         let mut hal_buffers = Vec::new();
         let mut hal_samplers = Vec::new();
@@ -3421,7 +3447,6 @@ impl Device {
                         bb,
                         binding,
                         decl,
-                        &mut buffer_init_actions,
                         &mut dynamic_binding_info,
                         &mut late_buffer_binding_sizes,
                         &mut used,
@@ -3442,7 +3467,6 @@ impl Device {
                             bb,
                             binding,
                             decl,
-                            &mut buffer_init_actions,
                             &mut dynamic_binding_info,
                             &mut late_buffer_binding_sizes,
                             &mut used,
@@ -3492,7 +3516,6 @@ impl Device {
                             decl,
                             view,
                             &mut used,
-                            &mut texture_init_actions,
                             &snatch_guard,
                         )?;
                         let res_index = hal_textures.len();
@@ -3511,7 +3534,6 @@ impl Device {
                             decl,
                             view,
                             &mut used,
-                            &mut texture_init_actions,
                             &snatch_guard,
                         )?;
 
@@ -3612,8 +3634,6 @@ impl Device {
             label: desc.label.to_string(),
             tracking_data: TrackingData::new(self.tracker_indices.bind_groups.clone()),
             used,
-            buffer_init_actions,
-            texture_init_actions,
             dynamic_binding_info,
             late_buffer_binding_infos,
         };

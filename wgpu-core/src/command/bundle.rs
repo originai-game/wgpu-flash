@@ -112,7 +112,6 @@ use crate::{
     },
     hub::Hub,
     id, impl_resource_type, impl_storage_item,
-    init_tracker::{BufferInitTrackerAction, MemoryInitKind, TextureInitTrackerAction},
     pipeline::{PipelineFlags, RenderPipeline},
     resource::{
         Buffer, DestroyedResourceError, Fallible, InvalidResourceError, Labeled, ParentDevice,
@@ -363,8 +362,6 @@ impl RenderBundleEncoder {
             flat_dynamic_offsets: Vec::new(),
             device: device.clone(),
             commands: Vec::new(),
-            buffer_memory_init_actions: Vec::new(),
-            texture_memory_init_actions: Vec::new(),
             next_dynamic_offset: 0,
             binder: Binder::new(),
             immediate_slots_set: Default::default(),
@@ -544,8 +541,6 @@ impl RenderBundleEncoder {
             flat_dynamic_offsets,
             device,
             commands,
-            buffer_memory_init_actions,
-            texture_memory_init_actions,
             ..
         } = state;
 
@@ -570,8 +565,6 @@ impl RenderBundleEncoder {
             is_stencil_read_only: self.is_stencil_read_only,
             device: device.clone(),
             used: trackers,
-            buffer_memory_init_actions,
-            texture_memory_init_actions,
             context,
             label: desc.label.to_string(),
             tracking_data: TrackingData::new(tracker_indices),
@@ -909,13 +902,6 @@ fn set_index_buffer(
     }
     let end = offset + buffer.resolve_binding_size(offset, size)?;
 
-    state
-        .buffer_memory_init_actions
-        .extend(buffer.initialization_status.read().create_action(
-            &buffer,
-            offset..end.get(),
-            MemoryInitKind::NeedsInitializedMemory,
-        ));
     state.set_index_buffer(buffer, index_format, offset..end.get());
     Ok(())
 }
@@ -955,13 +941,6 @@ fn set_vertex_buffer(
         let binding_size = buffer.resolve_binding_size(offset, size)?;
         let buffer_range = offset..(offset + binding_size);
 
-        state
-            .buffer_memory_init_actions
-            .extend(buffer.initialization_status.read().create_action(
-                &buffer,
-                buffer_range.clone(),
-                MemoryInitKind::NeedsInitializedMemory,
-            ));
         state.vertex.set_buffer(slot as usize, buffer, buffer_range);
         if let Some(pipeline) = state.pipeline.as_deref() {
             state.vertex.update_limits(&pipeline.vertex_steps);
@@ -1158,13 +1137,6 @@ fn multi_draw_indirect(
     // as a validation error, but it's pathological, so let's do the simpler thing for now
     // and do the better thing as part of eliminating pass/bundle duplication.
     assert!(offset <= wgt::BufferAddress::MAX - stride);
-    state
-        .buffer_memory_init_actions
-        .extend(buffer.initialization_status.read().create_action(
-            &buffer,
-            offset..(offset + stride),
-            MemoryInitKind::NeedsInitializedMemory,
-        ));
 
     let vertex_or_index_limit = if family == DrawCommandFamily::DrawIndexed {
         let index = state.index.as_mut().unwrap();
@@ -1260,8 +1232,6 @@ pub struct RenderBundle {
     pub(super) is_stencil_read_only: bool,
     pub(crate) device: Arc<Device>,
     pub(crate) used: RenderBundleScope,
-    pub(super) buffer_memory_init_actions: Vec<BufferInitTrackerAction>,
-    pub(super) texture_memory_init_actions: Vec<TextureInitTrackerAction>,
     pub(super) context: RenderPassContext,
     /// The `label` from the descriptor used to create the resource.
     label: String,
@@ -1626,8 +1596,6 @@ struct State {
 
     device: Arc<Device>,
     commands: Vec<ArcRenderCommand>,
-    buffer_memory_init_actions: Vec<BufferInitTrackerAction>,
-    texture_memory_init_actions: Vec<TextureInitTrackerAction>,
     next_dynamic_offset: usize,
     binder: Binder,
     /// A bitmask, tracking which 4-byte slots have been written via `set_immediates`.
@@ -1734,11 +1702,6 @@ impl State {
 
         self.commands
             .extend(entries.map(|(i, bind_group, dynamic_offsets)| {
-                self.buffer_memory_init_actions
-                    .extend_from_slice(&bind_group.buffer_init_actions);
-                self.texture_memory_init_actions
-                    .extend_from_slice(&bind_group.texture_init_actions);
-
                 self.flat_dynamic_offsets.extend_from_slice(dynamic_offsets);
 
                 ArcRenderCommand::SetBindGroup {

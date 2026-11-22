@@ -18,7 +18,6 @@ mod draw;
 mod encoder;
 mod encoder_command;
 pub mod ffi;
-mod memory_init;
 mod pass;
 mod query;
 mod ray_tracing;
@@ -68,9 +67,8 @@ pub use self::{
     transition_resources::TransitionResourcesError,
 };
 pub(crate) use self::{
-    clear::clear_texture,
+    clear::{clear_texture, TextureInitRange},
     encoder::EncodingState,
-    memory_init::CommandBufferTextureMemoryActions,
     render::{get_dst_stride_of_indirect_args, get_src_stride_of_indirect_args, VertexState},
     transfer::{
         extract_texture_selector, validate_linear_texture_data, validate_texture_buffer_copy,
@@ -93,7 +91,6 @@ use crate::id::Id;
 use crate::lock::{rank, Mutex};
 use crate::snatch::SnatchGuard;
 
-use crate::init_tracker::BufferInitTrackerAction;
 use crate::ray_tracing::{AsAction, BuildAccelerationStructureError};
 use crate::resource::{
     DestroyedResourceError, Fallible, InvalidOrDestroyedResourceError, InvalidResourceError,
@@ -849,8 +846,6 @@ pub(crate) struct BakedCommands {
     pub(crate) trackers: Tracker,
     pub(crate) temp_resources: Vec<TempResource>,
     pub(crate) indirect_draw_validation_resources: crate::indirect_validation::DrawResources,
-    buffer_memory_init_actions: Vec<BufferInitTrackerAction>,
-    texture_memory_actions: CommandBufferTextureMemoryActions,
     pub(crate) query_set_writes: query::QuerySetWrites,
     pub(crate) deferred_query_set_resolves: Vec<query::DeferredQuerySetResolve>,
 }
@@ -872,9 +867,6 @@ pub struct CommandBufferMutable {
     /// buffers/textures we actually need to initialize. If we're
     /// definitely going to write to something before we read from it,
     /// we don't need to clear its contents.
-    buffer_memory_init_actions: Vec<BufferInitTrackerAction>,
-    texture_memory_actions: CommandBufferTextureMemoryActions,
-
     as_actions: Vec<AsAction>,
     temp_resources: Vec<TempResource>,
 
@@ -900,8 +892,6 @@ impl CommandBufferMutable {
             trackers: self.trackers,
             temp_resources: self.temp_resources,
             indirect_draw_validation_resources: self.indirect_draw_validation_resources,
-            buffer_memory_init_actions: self.buffer_memory_init_actions,
-            texture_memory_actions: self.texture_memory_actions,
             query_set_writes: self.query_set_writes,
             deferred_query_set_resolves: self.deferred_query_set_resolves,
         }
@@ -972,8 +962,6 @@ impl CommandEncoder {
                         device.ordered_buffer_usages,
                         device.ordered_texture_usages,
                     ),
-                    buffer_memory_init_actions: Default::default(),
-                    texture_memory_actions: Default::default(),
                     as_actions: Default::default(),
                     temp_resources: Default::default(),
                     indirect_draw_validation_resources:
@@ -1158,8 +1146,6 @@ impl CommandEncoder {
                     device,
                     raw_encoder: &mut cmd_buf_data.encoder,
                     tracker: &mut cmd_buf_data.trackers,
-                    buffer_memory_init_actions: &mut cmd_buf_data.buffer_memory_init_actions,
-                    texture_memory_actions: &mut cmd_buf_data.texture_memory_actions,
                     as_actions: &mut cmd_buf_data.as_actions,
                     temp_resources: &mut cmd_buf_data.temp_resources,
                     indirect_draw_validation_resources: &mut cmd_buf_data
@@ -1250,8 +1236,6 @@ impl CommandEncoder {
                     device,
                     raw_encoder,
                     tracker: &mut cmd_buf_data.trackers,
-                    buffer_memory_init_actions: &mut cmd_buf_data.buffer_memory_init_actions,
-                    texture_memory_actions: &mut cmd_buf_data.texture_memory_actions,
                     as_actions: &mut cmd_buf_data.as_actions,
                     temp_resources: &mut cmd_buf_data.temp_resources,
                     indirect_draw_validation_resources: &mut cmd_buf_data

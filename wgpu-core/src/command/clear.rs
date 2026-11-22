@@ -9,7 +9,6 @@ use crate::{
     global::Global,
     hal_label,
     id::{BufferId, CommandEncoderId, TextureId},
-    init_tracker::{MemoryInitKind, TextureInitRange},
     resource::{
         Buffer, DestroyedResourceError, InvalidOrDestroyedResourceError, InvalidResourceError,
         Labeled, MissingBufferUsageError, ParentDevice, RawResourceAccess, ResourceErrorIdent,
@@ -209,13 +208,6 @@ pub(super) fn clear_buffer(
     }
 
     // Mark dest as initialized.
-    state
-        .buffer_memory_init_actions
-        .extend(dst_buffer.initialization_status.read().create_action(
-            &dst_buffer,
-            offset..end_offset,
-            MemoryInitKind::ImplicitlyInitialized,
-        ));
 
     // actual hal barrier & operation
     let dst_barrier = dst_pending.map(|pending| pending.into_hal(&dst_buffer, state.snatch_guard));
@@ -291,6 +283,23 @@ pub(super) fn clear_texture_cmd(
     )?;
 
     Ok(())
+}
+
+/// The mips and array layers of a texture a clear covers.
+#[derive(Debug, Clone)]
+pub(crate) struct TextureInitRange {
+    pub(crate) mip_range: Range<u32>,
+    // Strictly array layers. We do *not* track volume slices separately.
+    pub(crate) layer_range: Range<u32>,
+}
+
+impl From<TextureSelector> for TextureInitRange {
+    fn from(selector: TextureSelector) -> Self {
+        TextureInitRange {
+            mip_range: selector.mips,
+            layer_range: selector.layers,
+        }
+    }
 }
 
 /// Encode a texture clear operation.

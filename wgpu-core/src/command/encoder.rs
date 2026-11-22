@@ -1,12 +1,8 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use crate::{
-    command::{
-        memory_init::CommandBufferTextureMemoryActions,
-        query::{DeferredQuerySetResolve, QuerySetWrites},
-    },
+    command::query::{DeferredQuerySetResolve, QuerySetWrites},
     device::{queue::TempResource, Device},
-    init_tracker::BufferInitTrackerAction,
     ray_tracing::AsAction,
     snatch::SnatchGuard,
     track::Tracker,
@@ -39,8 +35,6 @@ pub(crate) struct EncodingState<'snatch_guard, 'cmd_enc, E: ?Sized = dyn hal::Dy
     pub(crate) raw_encoder: &'cmd_enc mut E,
 
     pub(crate) tracker: &'cmd_enc mut Tracker,
-    pub(crate) buffer_memory_init_actions: &'cmd_enc mut Vec<BufferInitTrackerAction>,
-    pub(crate) texture_memory_actions: &'cmd_enc mut CommandBufferTextureMemoryActions,
     pub(crate) as_actions: &'cmd_enc mut Vec<AsAction>,
     pub(crate) temp_resources: &'cmd_enc mut Vec<TempResource>,
     pub(crate) indirect_draw_validation_resources:

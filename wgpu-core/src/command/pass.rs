@@ -140,16 +140,6 @@ pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), Destroy
     let pipeline_layout = state.binder.pipeline_layout.as_ref().unwrap();
 
     for (i, bind_group, dynamic_offsets) in entries {
-        state.base.buffer_memory_init_actions.extend(
-            bind_group.buffer_init_actions.iter().filter_map(|action| {
-                action
-                    .buffer
-                    .initialization_status
-                    .read()
-                    .check_action(action)
-            }),
-        );
-
         let used_resource = bind_group
             .used
             .acceleration_structures

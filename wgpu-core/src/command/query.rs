@@ -7,7 +7,6 @@ use crate::{
     device::{Device, DeviceError, MissingFeatures},
     global::Global,
     id,
-    init_tracker::MemoryInitKind,
     resource::{
         Buffer, DestroyedResourceError, InvalidResourceError, MissingBufferUsageError,
         ParentDevice, QuerySet, RawResourceAccess, Trackable,
@@ -549,7 +548,7 @@ pub(super) fn resolve_query_set(
         .expect("`stride` * `query_count` overflowed `u32`, should be unreachable");
 
     let buffer_start_offset = destination_offset;
-    let buffer_end_offset = buffer_start_offset
+    buffer_start_offset
         .checked_add(bytes_used)
         .filter(|buffer_end_offset| *buffer_end_offset <= dst_buffer.size)
         .ok_or(ResolveError::BufferOverrun {
@@ -562,14 +561,6 @@ pub(super) fn resolve_query_set(
         })?;
 
     let query_set = state.tracker.query_sets.insert_single(query_set);
-
-    state
-        .buffer_memory_init_actions
-        .extend(dst_buffer.initialization_status.read().create_action(
-            &dst_buffer,
-            buffer_start_offset..buffer_end_offset,
-            MemoryInitKind::ImplicitlyInitialized,
-        ));
 
     let raw_encoder = state.raw_encoder.open_if_closed()?;
     let raw_dst_buffer = dst_buffer.try_raw(state.snatch_guard)?;
@@ -632,4 +623,76 @@ pub(super) fn resolve_query_set(
     }
 
     Ok(())
+}
+
+impl super::BakedCommands {
+    pub(crate) fn process_deferred_query_set_resolves(
+        &mut self,
+        device: &Device,
+        snatch_guard: &SnatchGuard<'_>,
+    ) -> Result<(), DeviceError> {
+        profiling::scope!("process_deferred_query_set_resolves");
+
+        for mut resolve in self.deferred_query_set_resolves.drain(..).rev() {
+            let raw_dst = resolve.dst_buffer.try_raw(snatch_guard).unwrap();
+            let raw_query_set = resolve.query_set.try_raw(snatch_guard).unwrap();
+
+            let raw_encoder = self.encoder.open_pass(crate::hal_label(
+                Some("(wgpu internal) Deferred query set resolve"),
+                device.instance_flags,
+            ))?;
+
+            let initialized_slots_guard = resolve.query_set.initialized_slots.lock();
+            let initialized_slots =
+                if let Some(query_set_writes) = resolve.query_set_writes.as_mut() {
+                    query_set_writes.or(&initialized_slots_guard);
+                    &*query_set_writes
+                } else {
+                    &*initialized_slots_guard
+                };
+
+            let mut start = resolve.start_query;
+            while start < resolve.end_query {
+                let is_initialized = initialized_slots[start as usize];
+                let end = (start + 1..resolve.end_query)
+                    .find(|&i| initialized_slots[i as usize] != is_initialized)
+                    .unwrap_or(resolve.end_query);
+
+                let byte_offset = resolve.destination_offset
+                    + (start - resolve.start_query) as u64 * resolve.stride;
+                let byte_len = (end - start) as u64 * resolve.stride;
+
+                if is_initialized {
+                    unsafe {
+                        raw_encoder.copy_query_results(
+                            raw_query_set,
+                            start..end,
+                            raw_dst,
+                            byte_offset,
+                            wgt::BufferSize::new_unchecked(resolve.stride),
+                        );
+                    }
+                } else {
+                    unsafe {
+                        raw_encoder.clear_buffer(raw_dst, byte_offset..byte_offset + byte_len);
+                    }
+                }
+
+                start = end;
+            }
+            drop(initialized_slots_guard);
+
+            self.encoder.close_and_insert_at(resolve.insertion_point)?;
+        }
+
+        // Update query set initialization state.
+        for query_set in self.trackers.query_sets.used_resources() {
+            if let Some(slots) = self.query_set_writes.get(&query_set.tracker_index()) {
+                let mut initialized = query_set.initialized_slots.lock();
+                initialized.or(slots);
+            }
+        }
+
+        Ok(())
+    }
 }

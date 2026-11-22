@@ -250,60 +250,6 @@ pub(crate) fn map_buffer(
 
     assert_eq!(offset % wgt::COPY_BUFFER_ALIGNMENT, 0);
     assert_eq!(size % wgt::COPY_BUFFER_ALIGNMENT, 0);
-    // Zero out uninitialized parts of the mapping. (Spec dictates all resources
-    // behave as if they were initialized with zero)
-    //
-    // If this is a read mapping, ideally we would use a `clear_buffer` command
-    // before reading the data from GPU (i.e. `invalidate_range`). However, this
-    // would require us to kick off and wait for a command buffer or piggy back
-    // on an existing one (the later is likely the only worthwhile option). As
-    // reading uninitialized memory isn't a particular important path to
-    // support, we instead just initialize the memory here and make sure it is
-    // GPU visible, so this happens at max only once for every buffer region.
-    //
-    // If this is a write mapping zeroing out the memory here is the only
-    // reasonable way as all data is pushed to GPU anyways.
-
-    let mapped = unsafe { core::slice::from_raw_parts_mut(mapping.ptr.as_ptr(), size as usize) };
-
-    // We can't call flush_mapped_ranges in this case, so we can't drain the uninitialized ranges either
-    if !mapping.is_coherent
-        && kind == HostMap::Read
-        && !buffer.usage.contains(wgt::BufferUsages::MAP_WRITE)
-    {
-        for uninitialized in buffer
-            .initialization_status
-            .write()
-            .uninitialized(offset..(size + offset))
-        {
-            // The mapping's pointer is already offset, however we track the
-            // uninitialized range relative to the buffer's start.
-            let fill_range =
-                (uninitialized.start - offset) as usize..(uninitialized.end - offset) as usize;
-            mapped[fill_range].fill(0);
-        }
-    } else {
-        for uninitialized in buffer
-            .initialization_status
-            .write()
-            .drain(offset..(size + offset))
-        {
-            // The mapping's pointer is already offset, however we track the
-            // uninitialized range relative to the buffer's start.
-            let fill_range =
-                (uninitialized.start - offset) as usize..(uninitialized.end - offset) as usize;
-            mapped[fill_range].fill(0);
-
-            // NOTE: This is only possible when MAPPABLE_PRIMARY_BUFFERS is enabled.
-            if !mapping.is_coherent
-                && kind == HostMap::Read
-                && buffer.usage.contains(wgt::BufferUsages::MAP_WRITE)
-            {
-                unsafe { raw_device.flush_mapped_ranges(raw_buffer, &[uninitialized]) };
-            }
-        }
-    }
-
     Ok(mapping)
 }
 

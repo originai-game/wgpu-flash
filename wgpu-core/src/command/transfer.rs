@@ -10,16 +10,10 @@ use wgt::{
 
 use crate::{
     api_log,
-    command::{
-        clear_texture, encoder::EncodingState, ArcCommand, CommandEncoderError, EncoderStateError,
-    },
+    command::{encoder::EncodingState, ArcCommand, CommandEncoderError, EncoderStateError},
     device::MissingDownlevelFlags,
     global::Global,
     id::{BufferId, CommandEncoderId, TextureId},
-    init_tracker::{
-        has_copy_partial_init_tracker_coverage, MemoryInitKind, TextureInitRange,
-        TextureInitTrackerAction,
-    },
     resource::{
         Buffer, MissingBufferUsageError, MissingTextureUsageError, ParentDevice, RawResourceAccess,
         Texture, TextureErrorDimension,
@@ -647,184 +641,6 @@ pub(crate) fn validate_copy_within_same_texture<T>(
     })
 }
 
-fn handle_texture_init(
-    state: &mut EncodingState,
-    init_kind: MemoryInitKind,
-    copy_texture: &TexelCopyTextureInfo,
-    copy_size: &Extent3d,
-    texture: &Arc<Texture>,
-) -> Result<(), ClearError> {
-    let init_layer_range = if texture.desc.dimension == wgt::TextureDimension::D3 {
-        // Init tracking only considers array layers, not depth/volume slices
-        0..1
-    } else {
-        copy_texture.origin.z..copy_texture.origin.z + copy_size.depth_or_array_layers
-    };
-    let init_action = TextureInitTrackerAction {
-        texture: texture.clone(),
-        range: TextureInitRange {
-            mip_range: copy_texture.mip_level..copy_texture.mip_level + 1,
-            layer_range: init_layer_range,
-        },
-        kind: init_kind,
-    };
-
-    // Register the init action.
-    let immediate_inits = state
-        .texture_memory_actions
-        .register_init_action(&{ init_action });
-
-    // In rare cases we may need to insert an init operation immediately onto the command buffer.
-    if !immediate_inits.is_empty() {
-        for init in immediate_inits {
-            clear_texture(
-                &init.texture,
-                TextureInitRange {
-                    mip_range: init.mip_level..(init.mip_level + 1),
-                    layer_range: init.layer..(init.layer + 1),
-                },
-                state.raw_encoder,
-                &mut state.tracker.textures,
-                &state.device.alignments,
-                state.device.zero_buffer.as_ref(),
-                state.snatch_guard,
-                state.device.instance_flags,
-            )?;
-        }
-    }
-
-    Ok(())
-}
-
-/// Prepare a transfer's source texture.
-///
-/// Ensure the source texture of a transfer is in the right initialization
-/// state, and record the state for after the transfer operation.
-fn handle_src_texture_init(
-    state: &mut EncodingState,
-    source: &TexelCopyTextureInfo,
-    copy_size: &Extent3d,
-    texture: &Arc<Texture>,
-) -> Result<(), TransferError> {
-    handle_texture_init(
-        state,
-        MemoryInitKind::NeedsInitializedMemory,
-        source,
-        copy_size,
-        texture,
-    )?;
-    Ok(())
-}
-
-/// Prepare a transfer's destination texture.
-///
-/// Ensure the destination texture of a transfer is in the right initialization
-/// state, and record the state for after the transfer operation.
-fn handle_dst_texture_init(
-    state: &mut EncodingState,
-    destination: &wgt::TexelCopyTextureInfo<Arc<Texture>>,
-    copy_size: &Extent3d,
-    texture: &Arc<Texture>,
-) -> Result<(), TransferError> {
-    // Attention: If we don't write full texture subresources, we need to a full
-    // clear first since we don't track subrects. This means that in rare cases
-    // even a *destination* texture of a transfer may need an immediate texture
-    // init.
-    let dst_init_kind =
-        if has_copy_partial_init_tracker_coverage(copy_size, destination, &texture.desc) {
-            MemoryInitKind::NeedsInitializedMemory
-        } else {
-            MemoryInitKind::ImplicitlyInitialized
-        };
-
-    handle_texture_init(state, dst_init_kind, destination, copy_size, texture)?;
-    Ok(())
-}
-
-/// Handle initialization tracking for a transfer's source or destination buffer.
-///
-/// Ensures that the transfer will not read from uninitialized memory, and updates
-/// the initialization state information to reflect the transfer.
-fn handle_buffer_init(
-    state: &mut EncodingState,
-    info: &wgt::TexelCopyBufferInfo<Arc<Buffer>>,
-    direction: CopySide,
-    required_buffer_bytes_in_copy: BufferAddress,
-    is_contiguous: bool,
-) {
-    const ALIGN_SIZE: BufferAddress = wgt::COPY_BUFFER_ALIGNMENT;
-    const ALIGN_MASK: BufferAddress = wgt::COPY_BUFFER_ALIGNMENT - 1;
-
-    let buffer = &info.buffer;
-    let start = info.layout.offset;
-    let end = info.layout.offset + required_buffer_bytes_in_copy;
-    if !is_contiguous || direction == CopySide::Source {
-        // If the transfer will read the buffer, then the whole region needs to
-        // be initialized.
-        //
-        // If the transfer will not write a contiguous region of the buffer,
-        // then we need to make sure the padding areas are initialized. For now,
-        // initialize the whole region, although this could be improved to
-        // initialize only the necessary parts if doing so is likely to be
-        // faster than initializing the whole thing.
-        //
-        // Adjust the start/end outwards to 4B alignment.
-        let aligned_start = start & !ALIGN_MASK;
-        let aligned_end = (end + ALIGN_MASK) & !ALIGN_MASK;
-        state
-            .buffer_memory_init_actions
-            .extend(buffer.initialization_status.read().create_action(
-                buffer,
-                aligned_start..aligned_end,
-                MemoryInitKind::NeedsInitializedMemory,
-            ));
-    } else {
-        // If the transfer will write a contiguous region of the buffer, then we
-        // don't need to initialize that region.
-        //
-        // However, if the start and end are not 4B aligned, we need to make
-        // sure that we don't end up trying to initialize non-4B-aligned regions
-        // later.
-        //
-        // Adjust the start/end inwards to 4B alignment, we will handle the
-        // first/last pieces differently.
-        let aligned_start = (start + ALIGN_MASK) & !ALIGN_MASK;
-        let aligned_end = end & !ALIGN_MASK;
-        if aligned_start != start {
-            state.buffer_memory_init_actions.extend(
-                buffer.initialization_status.read().create_action(
-                    buffer,
-                    aligned_start - ALIGN_SIZE..aligned_start,
-                    MemoryInitKind::NeedsInitializedMemory,
-                ),
-            );
-        }
-        if aligned_start != aligned_end {
-            state.buffer_memory_init_actions.extend(
-                buffer.initialization_status.read().create_action(
-                    buffer,
-                    aligned_start..aligned_end,
-                    MemoryInitKind::ImplicitlyInitialized,
-                ),
-            );
-        }
-        if aligned_end != end {
-            // It is possible that `aligned_end + ALIGN_SIZE > dst_buffer.size`,
-            // because `dst_buffer.size` is the user-requested size, not the
-            // final size of the buffer. The final size of the buffer is not
-            // readily available, but was rounded up to COPY_BUFFER_ALIGNMENT,
-            // so no overrun is possible.
-            state.buffer_memory_init_actions.extend(
-                buffer.initialization_status.read().create_action(
-                    buffer,
-                    aligned_end..aligned_end + ALIGN_SIZE,
-                    MemoryInitKind::NeedsInitializedMemory,
-                ),
-            );
-        }
-    }
-}
-
 impl Global {
     pub fn command_encoder_copy_buffer_to_buffer(
         &self,
@@ -1067,8 +883,6 @@ pub(super) fn copy_buffer_to_buffer(
         }
         .into());
     }
-    // NOTE: Should never overflow because of our earlier check.
-    let source_end_offset = source_offset + size;
 
     if destination_offset > dst_buffer.size {
         return Err(TransferError::BufferStartOffsetOverrun {
@@ -1088,8 +902,6 @@ pub(super) fn copy_buffer_to_buffer(
         }
         .into());
     }
-    // NOTE: Should never overflow because of our earlier check.
-    let destination_end_offset = destination_offset + size;
 
     // This must happen after parameter validation (so that errors are reported
     // as required by the spec), but before any side effects.
@@ -1099,20 +911,6 @@ pub(super) fn copy_buffer_to_buffer(
     }
 
     // Make sure source is initialized memory and mark dest as initialized.
-    state
-        .buffer_memory_init_actions
-        .extend(dst_buffer.initialization_status.read().create_action(
-            dst_buffer,
-            destination_offset..destination_end_offset,
-            MemoryInitKind::ImplicitlyInitialized,
-        ));
-    state
-        .buffer_memory_init_actions
-        .extend(src_buffer.initialization_status.read().create_action(
-            src_buffer,
-            source_offset..source_end_offset,
-            MemoryInitKind::NeedsInitializedMemory,
-        ));
 
     let region = hal::BufferCopy {
         src_offset: source_offset,
@@ -1174,15 +972,14 @@ pub(super) fn copy_buffer_to_texture(
         true, // alignment required for buffer offset
     )?;
 
-    let (required_buffer_bytes_in_copy, bytes_per_array_layer, is_contiguous) =
-        validate_linear_texture_data(
-            &source.layout,
-            dst_texture.desc.format,
-            destination.aspect,
-            src_buffer.size,
-            CopySide::Source,
-            copy_size,
-        )?;
+    let (_, bytes_per_array_layer, _) = validate_linear_texture_data(
+        &source.layout,
+        dst_texture.desc.format,
+        destination.aspect,
+        src_buffer.size,
+        CopySide::Source,
+        copy_size,
+    )?;
 
     if dst_texture.desc.format.is_depth_stencil_format() {
         state
@@ -1201,7 +998,6 @@ pub(super) fn copy_buffer_to_texture(
     // Handle texture init *before* dealing with barrier transitions so we
     // have an easier time inserting "immediate-inits" that may be required
     // by prior discards in rare cases.
-    handle_dst_texture_init(state, destination, copy_size, dst_texture)?;
 
     let src_pending = state
         .tracker
@@ -1217,14 +1013,6 @@ pub(super) fn copy_buffer_to_texture(
     let dst_barrier = dst_pending
         .map(|pending| pending.into_hal(dst_raw))
         .collect::<Vec<_>>();
-
-    handle_buffer_init(
-        state,
-        source,
-        CopySide::Source,
-        required_buffer_bytes_in_copy,
-        is_contiguous,
-    );
 
     let regions = (0..array_layer_count)
         .map(|rel_array_layer| {
@@ -1291,15 +1079,14 @@ pub(super) fn copy_texture_to_buffer(
         true, // alignment required for buffer offset
     )?;
 
-    let (required_buffer_bytes_in_copy, bytes_per_array_layer, is_contiguous) =
-        validate_linear_texture_data(
-            &destination.layout,
-            src_texture.desc.format,
-            source.aspect,
-            dst_buffer.size,
-            CopySide::Destination,
-            copy_size,
-        )?;
+    let (_, bytes_per_array_layer, _) = validate_linear_texture_data(
+        &destination.layout,
+        src_texture.desc.format,
+        source.aspect,
+        dst_buffer.size,
+        CopySide::Destination,
+        copy_size,
+    )?;
 
     if src_texture.desc.format.is_depth_stencil_format() {
         state
@@ -1323,7 +1110,6 @@ pub(super) fn copy_texture_to_buffer(
     // Handle texture init *before* dealing with barrier transitions so we
     // have an easier time inserting "immediate-inits" that may be required
     // by prior discards in rare cases.
-    handle_src_texture_init(state, source, copy_size, src_texture)?;
 
     let src_pending =
         state
@@ -1340,14 +1126,6 @@ pub(super) fn copy_texture_to_buffer(
         .set_single(dst_buffer, wgt::BufferUses::COPY_DST);
 
     let dst_barrier = dst_pending.map(|pending| pending.into_hal(dst_buffer, state.snatch_guard));
-
-    handle_buffer_init(
-        state,
-        destination,
-        CopySide::Destination,
-        required_buffer_bytes_in_copy,
-        is_contiguous,
-    );
 
     let regions = (0..array_layer_count)
         .map(|rel_array_layer| {
@@ -1509,8 +1287,6 @@ pub(super) fn copy_texture_to_texture(
     // Handle texture init *before* dealing with barrier transitions so we
     // have an easier time inserting "immediate-inits" that may be required
     // by prior discards in rare cases.
-    handle_src_texture_init(state, source, copy_size, src_texture)?;
-    handle_dst_texture_init(state, destination, copy_size, dst_texture)?;
 
     let src_pending =
         state

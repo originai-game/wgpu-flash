@@ -15,7 +15,6 @@ use crate::{
         bind::{Binder, BinderError},
         compute_command::ArcComputeCommand,
         encoder::EncodingState,
-        memory_init::{fixup_discarded_surfaces, SurfacesInDiscardState},
         pass::{self, flush_bindings_helper},
         pass_base, pass_try,
         query::{
@@ -30,7 +29,6 @@ use crate::{
     device::{Device, DeviceError, MissingDownlevelFlags, MissingFeatures},
     global::Global,
     hal_label, id, impl_resource_type,
-    init_tracker::MemoryInitKind,
     pipeline::ComputePipeline,
     resource::{
         self, Buffer, DestroyedResourceError, Fallible, InvalidResourceError, Labeled,
@@ -677,24 +675,6 @@ pub(super) fn encode_compute_pass(
         .open_if_closed()
         .map_pass_err(pass_scope)?;
 
-    // Discarded textures the pass's bind groups read are cleared before the
-    // pass begins, since a clear cannot be recorded inside it.
-    let mut pending_discard_init_fixups = SurfacesInDiscardState::new();
-    for command in base.commands.iter() {
-        if let ArcComputeCommand::SetBindGroup {
-            bind_group: Some(bind_group),
-            ..
-        } = command
-        {
-            for action in bind_group.texture_init_actions.iter() {
-                pending_discard_init_fixups.extend(
-                    parent_state
-                        .texture_memory_actions
-                        .register_init_action(action),
-                );
-            }
-        }
-    }
     let indices = &device.tracker_indices;
     parent_state
         .tracker
@@ -704,13 +684,6 @@ pub(super) fn encode_compute_pass(
         .tracker
         .textures
         .set_size(indices.textures.size());
-    fixup_discarded_surfaces(
-        pending_discard_init_fixups.into_iter(),
-        raw_encoder,
-        &mut parent_state.tracker.textures,
-        device,
-        parent_state.snatch_guard,
-    );
 
     let mut debug_scope_depth = 0;
 
@@ -722,8 +695,6 @@ pub(super) fn encode_compute_pass(
                 device,
                 raw_encoder,
                 tracker: parent_state.tracker,
-                buffer_memory_init_actions: parent_state.buffer_memory_init_actions,
-                texture_memory_actions: parent_state.texture_memory_actions,
                 as_actions: parent_state.as_actions,
                 temp_resources: parent_state.temp_resources,
                 indirect_draw_validation_resources: parent_state.indirect_draw_validation_resources,
@@ -1044,15 +1015,6 @@ fn dispatch_workgroups_indirect(
     }
 
     buffer.check_destroyed(state.pass.base.snatch_guard)?;
-
-    let stride = 3 * 4; // 3 integers, x/y/z group size
-    state.pass.base.buffer_memory_init_actions.extend(
-        buffer.initialization_status.read().create_action(
-            &buffer,
-            offset..(offset + stride),
-            MemoryInitKind::NeedsInitializedMemory,
-        ),
-    );
 
     if let Some(ref indirect_validation) = state.pass.base.device.indirect_validation {
         let params = indirect_validation.dispatch.params(

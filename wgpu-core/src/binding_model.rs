@@ -20,7 +20,6 @@ use wgt::error::{ErrorType, WebGpuError};
 use crate::{
     device::{bgl, Device, DeviceError, MissingDownlevelFlags, MissingFeatures},
     id::{BindGroupLayoutId, BufferId, ExternalTextureId, SamplerId, TextureViewId, TlasId},
-    init_tracker::{BufferInitTrackerAction, TextureInitTrackerAction},
     pipeline::{ComputePipeline, RenderPipeline},
     resource::{
         Buffer, DestroyedResourceError, ExternalTexture, InvalidResourceError, Labeled,
@@ -1323,16 +1322,6 @@ pub(crate) fn buffer_binding_type_alignment(
     }
 }
 
-pub(crate) fn buffer_binding_type_bounds_check_alignment(
-    alignments: &hal::Alignments,
-    binding_type: wgt::BufferBindingType,
-) -> wgt::BufferAddress {
-    match binding_type {
-        wgt::BufferBindingType::Uniform => alignments.uniform_bounds_check_alignment.get(),
-        wgt::BufferBindingType::Storage { .. } => wgt::COPY_BUFFER_ALIGNMENT,
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct BindGroupLateBufferBindingInfo {
     /// The normal binding index in the bind group.
@@ -1350,8 +1339,6 @@ pub struct BindGroup {
     pub(crate) label: String,
     pub(crate) tracking_data: TrackingData,
     pub(crate) used: BindGroupStates,
-    pub(crate) buffer_init_actions: Vec<BufferInitTrackerAction>,
-    pub(crate) texture_init_actions: Vec<TextureInitTrackerAction>,
     /// INVARIANT: Sorted by binding index order.
     pub(crate) dynamic_binding_info: Vec<BindGroupDynamicBindingData>,
     /// Actual binding sizes for buffers that don't have `min_binding_size`

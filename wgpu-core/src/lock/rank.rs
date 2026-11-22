@@ -120,11 +120,9 @@ define_lock_ranks! {
         BUFFER_MAP_STATE,
         DEVICE_COMMAND_INDICES,
         QUEUE_PENDING_WRITES,
-        TEXTURE_INITIALIZATION_STATUS,
         QUEUE_LIFE_TRACKER,
         BLAS_COMPACTION_STATE,
         BUFFER_BIND_GROUPS,
-        BUFFER_INITIALIZATION_STATUS,
         BUFFER_POOL,
         DEVICE_TRACE,
         DEVICE_USAGE_SCOPES,
@@ -149,19 +147,13 @@ define_lock_ranks! {
         BUFFER_MAP_STATE,
         DEVICE_TRACKERS,
         COMMAND_ALLOCATOR_FREE_ENCODERS,
-        BUFFER_INITIALIZATION_STATUS,
-        TEXTURE_INITIALIZATION_STATUS,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
-    }
-    rank TEXTURE_INITIALIZATION_STATUS "Texture::initialization_status" followed by {
-        DEVICE_TRACKERS,
     }
     rank DEVICE_TRACKERS "Device::trackers" followed by {
         TEXTURE_CLEAR_MODE,
     }
     rank QUEUE_LIFE_TRACKER "Queue::life_tracker" followed by {
         BUFFER_MAP_STATE,
-        BUFFER_INITIALIZATION_STATUS,
         BUFFER_POOL,
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         DEVICE_DEFERRED_DESTROY,
@@ -198,7 +190,6 @@ define_lock_ranks! {
     // Leaf ranks reachable from the graph above, alphabetical.
     rank BLAS_COMPACTION_STATE "Blas::compaction_state" followed by { }
     rank BUFFER_BIND_GROUPS "Buffer::bind_groups" followed by { }
-    rank BUFFER_INITIALIZATION_STATUS "Buffer::initialization_status" followed by { }
     rank BUFFER_POOL "BufferPool::buffers" followed by { }
     rank DEVICE_DEFERRED_DESTROY "Device::deferred_destroy" followed by { }
     rank DEVICE_TRACE "Device::trace" followed by { }

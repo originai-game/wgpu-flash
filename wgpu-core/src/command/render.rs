@@ -16,7 +16,6 @@ use crate::{
     binding_model::{BindError, ImmediateUploadError},
     command::{
         bind::Binder,
-        memory_init::{fixup_discarded_surfaces, SurfacesInDiscardState, TextureSurfaceDiscard},
         pass::{self, flush_bindings_helper},
         pass_base, pass_try,
         query::{
@@ -25,11 +24,11 @@ use crate::{
             QueryResetMap, QuerySetWrites,
         },
         render_command::ArcRenderCommand,
-        ArcCommand, ArcPassTimestampWrites, BasePass, BindGroupStateChange,
-        CommandBufferTextureMemoryActions, CommandEncoder, CommandEncoderError, DebugGroupError,
-        DrawCommandFamily, DrawError, DrawKind, EncoderStateError, EncodingState, ExecutionError,
-        InnerCommandEncoder, MapPassErr, PassErrorScope, PassStateError, PassTimestampWrites,
-        QueryUseError, Rect, RenderCommandError, StateChange, TimestampWritesError,
+        ArcCommand, ArcPassTimestampWrites, BasePass, BindGroupStateChange, CommandEncoder,
+        CommandEncoderError, DebugGroupError, DrawCommandFamily, DrawError, DrawKind,
+        EncoderStateError, EncodingState, ExecutionError, InnerCommandEncoder, MapPassErr,
+        PassErrorScope, PassStateError, PassTimestampWrites, QueryUseError, Rect,
+        RenderCommandError, StateChange, TimestampWritesError,
     },
     device::{
         AttachmentData, Device, DeviceError, MissingDownlevelFlags, MissingFeatures,
@@ -37,7 +36,6 @@ use crate::{
     },
     global::Global,
     hal_label, id, impl_resource_type,
-    init_tracker::{MemoryInitKind, TextureInitRange, TextureInitTrackerAction},
     pipeline::{PipelineFlags, RenderPipeline, VertexStep},
     resource::{
         Buffer, DestroyedResourceError, Fallible, InvalidResourceError, Labeled,
@@ -1145,46 +1143,10 @@ struct RenderPassInfo {
     is_stencil_read_only: bool,
     extent: wgt::Extent3d,
 
-    divergent_discarded_depth_stencil_aspect: Option<(wgt::TextureAspect, Arc<TextureView>)>,
     multiview_mask: Option<NonZeroU32>,
 }
 
 impl RenderPassInfo {
-    fn add_pass_texture_init_actions<V>(
-        load_op: LoadOp<V>,
-        store_op: StoreOp,
-        texture_memory_actions: &mut CommandBufferTextureMemoryActions,
-        view: &TextureView,
-        pending_discard_init_fixups: &mut SurfacesInDiscardState,
-    ) {
-        if matches!(load_op, LoadOp::Load) {
-            pending_discard_init_fixups.extend(texture_memory_actions.register_init_action(
-                &TextureInitTrackerAction {
-                    texture: view.parent.clone(),
-                    range: TextureInitRange::from(view.selector.clone()),
-                    // Note that this is needed even if the target is discarded,
-                    kind: MemoryInitKind::NeedsInitializedMemory,
-                },
-            ));
-        } else if store_op == StoreOp::Store {
-            // Clear + Store
-            texture_memory_actions.register_implicit_init(
-                &view.parent,
-                TextureInitRange::from(view.selector.clone()),
-            );
-        }
-        if store_op == StoreOp::Discard {
-            // the discard happens at the *end* of a pass, but recording the
-            // discard right away be alright since the texture can't be used
-            // during the pass anyways
-            texture_memory_actions.discard(TextureSurfaceDiscard {
-                texture: view.parent.clone(),
-                mip_level: view.selector.mips.start,
-                layer: view.selector.layers.start,
-            });
-        }
-    }
-
     fn start(
         device: &Arc<Device>,
         hal_label: Option<&str>,
@@ -1196,9 +1158,7 @@ impl RenderPassInfo {
         mut occlusion_query_set: Option<Arc<QuerySet>>,
         encoder: &mut dyn hal::DynCommandEncoder,
         trackers: &mut Tracker,
-        texture_memory_actions: &mut CommandBufferTextureMemoryActions,
         pending_query_resets: &mut QueryResetMap,
-        pending_discard_init_fixups: &mut SurfacesInDiscardState,
         snatch_guard: &SnatchGuard<'_>,
         query_set_writes: &mut QuerySetWrites,
         multiview_mask: Option<NonZeroU32>,
@@ -1214,8 +1174,6 @@ impl RenderPassInfo {
         let mut is_stencil_read_only = false;
 
         let mut render_attachments = AttachmentDataVec::<RenderAttachment>::new();
-        let mut discarded_surfaces = AttachmentDataVec::new();
-        let mut divergent_discarded_depth_stencil_aspect = None;
 
         let mut attachment_location = AttachmentErrorLocation::Color {
             index: usize::MAX,
@@ -1296,94 +1254,6 @@ impl RenderPassInfo {
             let view = &at.view;
             check_multiview(view)?;
             add_view(view, AttachmentErrorLocation::Depth)?;
-
-            let ds_aspects = view.desc.aspects();
-
-            if !ds_aspects.contains(hal::FormatAspects::STENCIL)
-                || (at.stencil.load_op().eq_variant(at.depth.load_op())
-                    && at.stencil.store_op() == at.depth.store_op())
-            {
-                Self::add_pass_texture_init_actions(
-                    at.depth.load_op(),
-                    at.depth.store_op(),
-                    texture_memory_actions,
-                    view,
-                    pending_discard_init_fixups,
-                );
-            } else if !ds_aspects.contains(hal::FormatAspects::DEPTH) {
-                Self::add_pass_texture_init_actions(
-                    at.stencil.load_op(),
-                    at.stencil.store_op(),
-                    texture_memory_actions,
-                    view,
-                    pending_discard_init_fixups,
-                );
-            } else {
-                // This is the only place (anywhere in wgpu) where Stencil &
-                // Depth init state can diverge.
-                //
-                // To safe us the overhead of tracking init state of texture
-                // aspects everywhere, we're going to cheat a little bit in
-                // order to keep the init state of both Stencil and Depth
-                // aspects in sync. The expectation is that we hit this path
-                // extremely rarely!
-                //
-                // Diverging LoadOp, i.e. Load + Clear:
-                //
-                // Record MemoryInitKind::NeedsInitializedMemory for the entire
-                // surface, a bit wasteful on unit but no negative effect!
-                //
-                // Rationale: If the loaded channel is uninitialized it needs
-                // clearing, the cleared channel doesn't care. (If everything is
-                // already initialized nothing special happens)
-                //
-                // (possible minor optimization: Clear caused by
-                // NeedsInitializedMemory should know that it doesn't need to
-                // clear the aspect that was set to C)
-                let need_init_beforehand =
-                    at.depth.load_op() == LoadOp::Load || at.stencil.load_op() == LoadOp::Load;
-                if need_init_beforehand {
-                    pending_discard_init_fixups.extend(
-                        texture_memory_actions.register_init_action(&TextureInitTrackerAction {
-                            texture: view.parent.clone(),
-                            range: TextureInitRange::from(view.selector.clone()),
-                            kind: MemoryInitKind::NeedsInitializedMemory,
-                        }),
-                    );
-                }
-
-                // Diverging Store, i.e. Discard + Store:
-                //
-                // Immediately zero out channel that is set to discard after
-                // we're done with the render pass. This allows us to set the
-                // entire surface to MemoryInitKind::ImplicitlyInitialized (if
-                // it isn't already set to NeedsInitializedMemory).
-                //
-                // (possible optimization: Delay and potentially drop this zeroing)
-                if at.depth.store_op() != at.stencil.store_op() {
-                    if !need_init_beforehand {
-                        texture_memory_actions.register_implicit_init(
-                            &view.parent,
-                            TextureInitRange::from(view.selector.clone()),
-                        );
-                    }
-                    divergent_discarded_depth_stencil_aspect = Some((
-                        if at.depth.store_op() == StoreOp::Discard {
-                            wgt::TextureAspect::DepthOnly
-                        } else {
-                            wgt::TextureAspect::StencilOnly
-                        },
-                        view.clone(),
-                    ));
-                } else if at.depth.store_op() == StoreOp::Discard {
-                    // Both are discarded using the regular path.
-                    discarded_surfaces.push(TextureSurfaceDiscard {
-                        texture: view.parent.clone(),
-                        mip_level: view.selector.mips.start,
-                        layer: view.selector.layers.start,
-                    });
-                }
-            }
 
             is_depth_read_only = at.depth.is_readonly();
             is_stencil_read_only = at.stencil.is_readonly();
@@ -1530,13 +1400,6 @@ impl RenderPassInfo {
 
             check_attachment_overlap(&mut attachment_set, color_view, at.depth_slice)?;
 
-            Self::add_pass_texture_init_actions(
-                at.load_op,
-                at.store_op,
-                texture_memory_actions,
-                color_view,
-                pending_discard_init_fixups,
-            );
             render_attachments
                 .push(color_view.to_render_attachment(wgt::TextureUses::COLOR_TARGET));
 
@@ -1600,10 +1463,6 @@ impl RenderPassInfo {
                     });
                 }
 
-                texture_memory_actions.register_implicit_init(
-                    &resolve_view.parent,
-                    TextureInitRange::from(resolve_view.selector.clone()),
-                );
                 render_attachments
                     .push(resolve_view.to_render_attachment(wgt::TextureUses::COLOR_TARGET));
 
@@ -1719,16 +1578,9 @@ impl RenderPassInfo {
         }
 
         // `scope` holds the whole pass's usage (see `prescan_render_pass`), so
-        // its clears, query resets and barriers go in right here, ahead of the
-        // pass in the same command buffer.
+        // its query resets and barriers go in right here, ahead of the pass in
+        // the same command buffer.
         if let Some(pass_query_resets) = inline_pre_pass {
-            fixup_discarded_surfaces(
-                pending_discard_init_fixups.drain(..),
-                encoder,
-                &mut trackers.textures,
-                device,
-                snatch_guard,
-            );
             pending_query_resets.reset_queries(encoder, snatch_guard)?;
             pass_query_resets.reset_queries(encoder, snatch_guard)?;
             CommandEncoder::insert_barriers_from_scope(encoder, trackers, scope, snatch_guard);
@@ -1763,70 +1615,14 @@ impl RenderPassInfo {
             is_depth_read_only,
             is_stencil_read_only,
             extent,
-            divergent_discarded_depth_stencil_aspect,
             multiview_mask,
         })
     }
 
-    fn finish(
-        self,
-        device: &Device,
-        raw: &mut dyn hal::DynCommandEncoder,
-        snatch_guard: &SnatchGuard,
-        instance_flags: InstanceFlags,
-    ) -> Result<(), RenderPassErrorInner> {
+    fn finish(self, raw: &mut dyn hal::DynCommandEncoder) -> Result<(), RenderPassErrorInner> {
         profiling::scope!("RenderPassInfo::finish");
         unsafe {
             raw.end_render_pass();
-        }
-
-        // If either only stencil or depth was discarded, we put in a special
-        // clear pass to keep the init status of the aspects in sync. We do this
-        // so we don't need to track init state for depth/stencil aspects
-        // individually.
-        //
-        // Note that we don't go the usual route of "brute force" initializing
-        // the texture when need arises here, since this path is actually
-        // something a user may genuinely want (where as the other cases are
-        // more seen along the lines as gracefully handling a user error).
-        if let Some((aspect, view)) = self.divergent_discarded_depth_stencil_aspect {
-            let (depth_ops, stencil_ops) = if aspect == wgt::TextureAspect::DepthOnly {
-                (
-                    hal::AttachmentOps::LOAD_CLEAR | hal::AttachmentOps::STORE, // clear depth
-                    hal::AttachmentOps::LOAD | hal::AttachmentOps::STORE,       // unchanged stencil
-                )
-            } else {
-                (
-                    hal::AttachmentOps::LOAD | hal::AttachmentOps::STORE, // unchanged stencil
-                    hal::AttachmentOps::LOAD_CLEAR | hal::AttachmentOps::STORE, // clear depth
-                )
-            };
-            let desc = hal::RenderPassDescriptor::<'_, _, dyn hal::DynTextureView> {
-                label: hal_label(
-                    Some("(wgpu internal) Zero init discarded depth/stencil aspect"),
-                    instance_flags,
-                ),
-                extent: view.render_extent.unwrap(),
-                sample_count: view.samples,
-                color_attachments: &[],
-                depth_stencil_attachment: Some(hal::DepthStencilAttachment {
-                    target: hal::Attachment {
-                        view: view.try_raw(snatch_guard)?,
-                        usage: wgt::TextureUses::DEPTH_STENCIL_WRITE,
-                    },
-                    depth_ops,
-                    stencil_ops,
-                    clear_value: (0.0, 0),
-                }),
-                multiview_mask: self.multiview_mask,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            };
-            unsafe {
-                raw.begin_render_pass(&desc)
-                    .map_err(|e| device.handle_hal_error(e))?;
-                raw.end_render_pass();
-            }
         }
 
         Ok(())
@@ -2316,8 +2112,8 @@ pub(super) fn encode_render_pass(
 
     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
 
-    // The pass's whole usage scope, its discarded-surface clears and its
-    // query resets are known before it is recorded (`prescan_render_pass`),
+    // The pass's whole usage scope and its query resets are known before it
+    // is recorded (`prescan_render_pass`),
     // so they go into the encoder's open command buffer right ahead of the
     // pass: one command buffer per encoder. Indirect draw validation is the
     // exception: its compute pass depends on the draws, so with it the pass
@@ -2325,15 +2121,12 @@ pub(super) fn encode_render_pass(
     let inline = device.indirect_validation.is_none();
 
     let mut scope = device.new_usage_scope();
-    let mut pending_discard_init_fixups = SurfacesInDiscardState::new();
     let mut pass_query_resets = QueryResetMap::new();
     prescan_render_pass(
         device,
         &base.commands,
         occlusion_query_set.as_ref(),
         &mut scope,
-        parent_state.texture_memory_actions,
-        &mut pending_discard_init_fixups,
         &mut pass_query_resets,
     )
     .map_pass_err(pass_scope)?;
@@ -2358,7 +2151,7 @@ pub(super) fn encode_render_pass(
     }
     .map_pass_err(pass_scope)?;
 
-    let (scope, pending_discard_init_fixups, pending_query_resets) = {
+    let (scope, pending_query_resets) = {
         let mut pending_query_resets = QueryResetMap::new();
 
         let info = RenderPassInfo::start(
@@ -2372,9 +2165,7 @@ pub(super) fn encode_render_pass(
             occlusion_query_set.clone(),
             raw_encoder,
             parent_state.tracker,
-            parent_state.texture_memory_actions,
             &mut pending_query_resets,
-            &mut pending_discard_init_fixups,
             parent_state.snatch_guard,
             parent_state.query_set_writes,
             multiview_mask,
@@ -2400,8 +2191,6 @@ pub(super) fn encode_render_pass(
                     device,
                     raw_encoder,
                     tracker: parent_state.tracker,
-                    buffer_memory_init_actions: parent_state.buffer_memory_init_actions,
-                    texture_memory_actions: parent_state.texture_memory_actions,
                     as_actions: parent_state.as_actions,
                     temp_resources: parent_state.temp_resources,
                     indirect_draw_validation_resources: parent_state
@@ -2734,12 +2523,7 @@ pub(super) fn encode_render_pass(
 
         state
             .info
-            .finish(
-                device,
-                state.pass.base.raw_encoder,
-                state.pass.base.snatch_guard,
-                device.instance_flags,
-            )
+            .finish(state.pass.base.raw_encoder)
             .map_pass_err(pass_scope)?;
 
         if inline {
@@ -2749,7 +2533,7 @@ pub(super) fn encode_render_pass(
         let trackers = state.pass.scope;
 
         parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
-        (trackers, pending_discard_init_fixups, pending_query_resets)
+        (trackers, pending_query_resets)
     };
 
     let encoder = &mut parent_state.raw_encoder;
@@ -2762,14 +2546,6 @@ pub(super) fn encode_render_pass(
                 device.instance_flags,
             ))
             .map_pass_err(pass_scope)?;
-
-        fixup_discarded_surfaces(
-            pending_discard_init_fixups.into_iter(),
-            transit,
-            &mut tracker.textures,
-            device,
-            parent_state.snatch_guard,
-        );
 
         pending_query_resets
             .reset_queries(transit, parent_state.snatch_guard)
@@ -2807,16 +2583,12 @@ pub(super) fn encode_render_pass(
 
 /// Gathers what has to happen before a render pass begins: every resource
 /// the pass uses goes into `scope` (attachments are added by
-/// `RenderPassInfo::start`), the discarded surfaces it reads into
-/// `pending_discard_init_fixups`, and the queries it writes into
-/// `query_resets`. The commands are validated when they are recorded.
+/// `RenderPassInfo::start`) and the queries it writes into `query_resets`. The commands are validated when they are recorded.
 fn prescan_render_pass(
     device: &Device,
     commands: &[ArcRenderCommand],
     occlusion_query_set: Option<&Arc<QuerySet>>,
     scope: &mut UsageScope<'_>,
-    texture_memory_actions: &mut CommandBufferTextureMemoryActions,
-    pending_discard_init_fixups: &mut SurfacesInDiscardState,
     query_resets: &mut QueryResetMap,
 ) -> Result<(), RenderPassErrorInner> {
     profiling::scope!("prescan_render_pass");
@@ -2839,10 +2611,6 @@ fn prescan_render_pass(
                 ..
             } => {
                 unsafe { scope.merge_bind_group(&bind_group.used)? };
-                for action in bind_group.texture_init_actions.iter() {
-                    pending_discard_init_fixups
-                        .extend(texture_memory_actions.register_init_action(action));
-                }
             }
             ArcRenderCommand::SetIndexBuffer { buffer, .. } => {
                 scope.buffers.merge_single(buffer, wgt::BufferUses::INDEX)?;
@@ -2887,10 +2655,6 @@ fn prescan_render_pass(
             }
             ArcRenderCommand::ExecuteBundle(bundle) => {
                 unsafe { scope.merge_render_bundle(&bundle.used)? };
-                for action in bundle.texture_memory_init_actions.iter() {
-                    pending_discard_init_fixups
-                        .extend(texture_memory_actions.register_init_action(action));
-                }
             }
             _ => {}
         }
@@ -2995,14 +2759,6 @@ fn set_index_buffer(
     let end = offset + resolved_size;
     state.index.update_buffer(offset..end, index_format);
 
-    state.pass.base.buffer_memory_init_actions.extend(
-        buffer.initialization_status.read().create_action(
-            &buffer,
-            offset..end,
-            MemoryInitKind::NeedsInitializedMemory,
-        ),
-    );
-
     unsafe {
         hal::DynCommandEncoder::set_index_buffer(
             state.pass.base.raw_encoder,
@@ -3051,14 +2807,6 @@ fn set_vertex_buffer(
             .resolve_binding_size(offset, size)
             .map_err(RenderCommandError::from)?;
         let buffer_range = offset..(offset + binding_size);
-
-        state.pass.base.buffer_memory_init_actions.extend(
-            buffer.initialization_status.read().create_action(
-                &buffer,
-                buffer_range.clone(),
-                MemoryInitKind::NeedsInitializedMemory,
-            ),
-        );
 
         state
             .vertex
@@ -3384,7 +3132,7 @@ fn multi_draw_indirect(
     }
 
     let stride = get_src_stride_of_indirect_args(family);
-    let args_size = match stride.checked_mul(u64::from(count)) {
+    match stride.checked_mul(u64::from(count)) {
         Some(sz) if sz <= indirect_buffer.size && indirect_buffer.size - sz >= offset => sz,
         args_size => {
             return Err(RenderPassErrorInner::IndirectBufferOverrun {
@@ -3395,14 +3143,6 @@ fn multi_draw_indirect(
             });
         }
     };
-
-    state.pass.base.buffer_memory_init_actions.extend(
-        indirect_buffer.initialization_status.read().create_action(
-            &indirect_buffer,
-            offset..offset + args_size,
-            MemoryInitKind::NeedsInitializedMemory,
-        ),
-    );
 
     fn draw(
         raw_encoder: &mut dyn hal::DynCommandEncoder,
@@ -3578,7 +3318,7 @@ fn multi_draw_indirect_count(
         return Err(RenderPassErrorInner::UnalignedIndirectBufferOffset(offset));
     }
 
-    let args_size = match stride.checked_mul(u64::from(max_count)) {
+    match stride.checked_mul(u64::from(max_count)) {
         Some(sz) if sz <= indirect_buffer.size && indirect_buffer.size - sz >= offset => sz,
         args_size => {
             return Err(RenderPassErrorInner::IndirectBufferOverrun {
@@ -3590,14 +3330,6 @@ fn multi_draw_indirect_count(
         }
     };
 
-    state.pass.base.buffer_memory_init_actions.extend(
-        indirect_buffer.initialization_status.read().create_action(
-            &indirect_buffer,
-            offset..offset + args_size,
-            MemoryInitKind::NeedsInitializedMemory,
-        ),
-    );
-
     let begin_count_offset = count_buffer_offset;
     let count_bytes = 4;
     if count_buffer.size < count_bytes || count_buffer.size - count_bytes < count_buffer_offset {
@@ -3607,13 +3339,6 @@ fn multi_draw_indirect_count(
             count_buffer_size: count_buffer.size,
         });
     }
-    state.pass.base.buffer_memory_init_actions.extend(
-        count_buffer.initialization_status.read().create_action(
-            &count_buffer,
-            count_buffer_offset..count_buffer_offset + count_bytes,
-            MemoryInitKind::NeedsInitializedMemory,
-        ),
-    );
 
     match family {
         DrawCommandFamily::Draw => unsafe {
@@ -3677,19 +3402,6 @@ fn execute_bundle(
             },
         );
     }
-
-    state.pass.base.buffer_memory_init_actions.extend(
-        bundle
-            .buffer_memory_init_actions
-            .iter()
-            .filter_map(|action| {
-                action
-                    .buffer
-                    .initialization_status
-                    .read()
-                    .check_action(action)
-            }),
-    );
 
     unsafe {
         bundle.execute(
