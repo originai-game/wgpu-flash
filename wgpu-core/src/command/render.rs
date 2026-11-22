@@ -336,7 +336,7 @@ pub struct RenderPass {
 
     // Resource binding dedupe state.
     current_bind_groups: BindGroupStateChange,
-    current_pipeline: StateChange<id::RenderPipelineId>,
+    current_pipeline: StateChange<usize>,
 
     /// The pass's commands go straight to wgpu-hal (`live.rs`).
     pub(super) live: Option<Box<super::live::LivePass>>,
@@ -3478,7 +3478,7 @@ impl Global {
         &self,
         pass: &mut RenderPass,
         index: u32,
-        bind_group_id: Option<id::BindGroupId>,
+        bind_group: Option<Fallible<crate::binding_model::BindGroup>>,
         offsets: &[DynamicOffset],
     ) -> Result<(), PassStateError> {
         let scope = PassErrorScope::SetBindGroup;
@@ -3489,7 +3489,7 @@ impl Global {
         let base = pass_base!(pass, scope);
 
         if pass.current_bind_groups.set_and_check_redundant(
-            bind_group_id,
+            bind_group.as_ref().map(Fallible::key),
             index,
             &mut base.dynamic_offsets,
             offsets,
@@ -3497,15 +3497,10 @@ impl Global {
             return Ok(());
         }
 
-        let mut bind_group = None;
-        if let Some(bind_group_id) = bind_group_id {
-            let hub = &self.hub;
-            bind_group = Some(pass_try!(
-                base,
-                scope,
-                hub.bind_groups.get(bind_group_id).get(),
-            ));
-        }
+        let bind_group = match bind_group {
+            Some(bind_group) => Some(pass_try!(base, scope, bind_group.get())),
+            None => None,
+        };
 
         super::live::record(
             &mut pass.live,
@@ -3531,17 +3526,24 @@ impl Global {
         let mut pass = pass
             .try_lock()
             .expect("RenderPasses should not be used concurrently");
-        self.render_pass_set_bind_group(&mut pass, index, bind_group_id, offsets)
+        self.render_pass_set_bind_group(
+            &mut pass,
+            index,
+            bind_group_id.map(|id| self.hub.bind_groups.get(id)),
+            offsets,
+        )
     }
 
     pub fn render_pass_set_pipeline(
         &self,
         pass: &mut RenderPass,
-        pipeline_id: id::RenderPipelineId,
+        pipeline: Arc<RenderPipeline>,
     ) -> Result<(), PassStateError> {
         let scope = PassErrorScope::SetPipelineRender;
 
-        let redundant = pass.current_pipeline.set_and_check_redundant(pipeline_id);
+        let redundant = pass
+            .current_pipeline
+            .set_and_check_redundant(Arc::as_ptr(&pipeline) as usize);
 
         // This statement will return an error if the pass is ended.
         // Its important the error check comes before the early-out for `redundant`.
@@ -3551,8 +3553,6 @@ impl Global {
             return Ok(());
         }
 
-        let hub = &self.hub;
-        let pipeline = hub.render_pipelines.get(pipeline_id);
         pass_try!(base, scope, pipeline.check_valid());
 
         super::live::record(
@@ -3573,13 +3573,13 @@ impl Global {
         let mut pass = pass
             .try_lock()
             .expect("RenderPasses should not be used concurrently");
-        self.render_pass_set_pipeline(&mut pass, pipeline_id)
+        self.render_pass_set_pipeline(&mut pass, self.hub.render_pipelines.get(pipeline_id))
     }
 
     pub fn render_pass_set_index_buffer(
         &self,
         pass: &mut RenderPass,
-        buffer_id: id::BufferId,
+        buffer: Fallible<Buffer>,
         index_format: IndexFormat,
         offset: BufferAddress,
         size: Option<BufferSize>,
@@ -3591,7 +3591,7 @@ impl Global {
             &mut pass.live,
             base,
             ArcRenderCommand::SetIndexBuffer {
-                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                buffer: pass_try!(base, scope, buffer.get()),
                 index_format,
                 offset,
                 size,
@@ -3613,24 +3613,29 @@ impl Global {
         let mut pass = pass
             .try_lock()
             .expect("RenderPasses should not be used concurrently");
-        self.render_pass_set_index_buffer(&mut pass, buffer_id, index_format, offset, size)
+        self.render_pass_set_index_buffer(
+            &mut pass,
+            self.hub.buffers.get(buffer_id),
+            index_format,
+            offset,
+            size,
+        )
     }
 
     pub fn render_pass_set_vertex_buffer(
         &self,
         pass: &mut RenderPass,
         slot: u32,
-        buffer_id: Option<id::BufferId>,
+        buffer: Option<Fallible<Buffer>>,
         offset: BufferAddress,
         size: Option<BufferSize>,
     ) -> Result<(), PassStateError> {
         let scope = PassErrorScope::SetVertexBuffer;
         let base = pass_base!(pass, scope);
 
-        let buffer = if let Some(buffer_id) = buffer_id {
-            Some(pass_try!(base, scope, self.resolve_buffer_id(buffer_id)))
-        } else {
-            None
+        let buffer = match buffer {
+            Some(buffer) => Some(pass_try!(base, scope, buffer.get())),
+            None => None,
         };
 
         super::live::record(
@@ -3659,7 +3664,13 @@ impl Global {
         let mut pass = pass
             .try_lock()
             .expect("RenderPasses should not be used concurrently");
-        self.render_pass_set_vertex_buffer(&mut pass, slot, buffer_id, offset, size)
+        self.render_pass_set_vertex_buffer(
+            &mut pass,
+            slot,
+            buffer_id.map(|id| self.hub.buffers.get(id)),
+            offset,
+            size,
+        )
     }
 
     pub fn render_pass_set_blend_constant(
@@ -3977,7 +3988,7 @@ impl Global {
     pub fn render_pass_draw_indirect(
         &self,
         pass: &mut RenderPass,
-        buffer_id: id::BufferId,
+        buffer: Fallible<Buffer>,
         offset: BufferAddress,
     ) -> Result<(), PassStateError> {
         let scope = PassErrorScope::Draw {
@@ -3990,7 +4001,7 @@ impl Global {
             &mut pass.live,
             base,
             ArcRenderCommand::DrawIndirect {
-                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                buffer: pass_try!(base, scope, buffer.get()),
                 offset,
                 count: 1,
                 family: DrawCommandFamily::Draw,
@@ -4013,13 +4024,13 @@ impl Global {
         let mut pass = pass
             .try_lock()
             .expect("RenderPasses should not be used concurrently");
-        self.render_pass_draw_indirect(&mut pass, buffer_id, offset)
+        self.render_pass_draw_indirect(&mut pass, self.hub.buffers.get(buffer_id), offset)
     }
 
     pub fn render_pass_draw_indexed_indirect(
         &self,
         pass: &mut RenderPass,
-        buffer_id: id::BufferId,
+        buffer: Fallible<Buffer>,
         offset: BufferAddress,
     ) -> Result<(), PassStateError> {
         let scope = PassErrorScope::Draw {
@@ -4032,7 +4043,7 @@ impl Global {
             &mut pass.live,
             base,
             ArcRenderCommand::DrawIndirect {
-                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                buffer: pass_try!(base, scope, buffer.get()),
                 offset,
                 count: 1,
                 family: DrawCommandFamily::DrawIndexed,
@@ -4055,13 +4066,13 @@ impl Global {
         let mut pass = pass
             .try_lock()
             .expect("RenderPasses should not be used concurrently");
-        self.render_pass_draw_indexed_indirect(&mut pass, buffer_id, offset)
+        self.render_pass_draw_indexed_indirect(&mut pass, self.hub.buffers.get(buffer_id), offset)
     }
 
     pub fn render_pass_draw_mesh_tasks_indirect(
         &self,
         pass: &mut RenderPass,
-        buffer_id: id::BufferId,
+        buffer: Fallible<Buffer>,
         offset: BufferAddress,
     ) -> Result<(), RenderPassError> {
         let scope = PassErrorScope::Draw {
@@ -4074,7 +4085,7 @@ impl Global {
             &mut pass.live,
             base,
             ArcRenderCommand::DrawIndirect {
-                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                buffer: pass_try!(base, scope, buffer.get()),
                 offset,
                 count: 1,
                 family: DrawCommandFamily::DrawMeshTasks,
@@ -4090,7 +4101,7 @@ impl Global {
     pub fn render_pass_multi_draw_indirect(
         &self,
         pass: &mut RenderPass,
-        buffer_id: id::BufferId,
+        buffer: Fallible<Buffer>,
         offset: BufferAddress,
         count: u32,
     ) -> Result<(), PassStateError> {
@@ -4104,7 +4115,7 @@ impl Global {
             &mut pass.live,
             base,
             ArcRenderCommand::DrawIndirect {
-                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                buffer: pass_try!(base, scope, buffer.get()),
                 offset,
                 count,
                 family: DrawCommandFamily::Draw,
@@ -4120,7 +4131,7 @@ impl Global {
     pub fn render_pass_multi_draw_indexed_indirect(
         &self,
         pass: &mut RenderPass,
-        buffer_id: id::BufferId,
+        buffer: Fallible<Buffer>,
         offset: BufferAddress,
         count: u32,
     ) -> Result<(), PassStateError> {
@@ -4134,7 +4145,7 @@ impl Global {
             &mut pass.live,
             base,
             ArcRenderCommand::DrawIndirect {
-                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                buffer: pass_try!(base, scope, buffer.get()),
                 offset,
                 count,
                 family: DrawCommandFamily::DrawIndexed,
@@ -4150,7 +4161,7 @@ impl Global {
     pub fn render_pass_multi_draw_mesh_tasks_indirect(
         &self,
         pass: &mut RenderPass,
-        buffer_id: id::BufferId,
+        buffer: Fallible<Buffer>,
         offset: BufferAddress,
         count: u32,
     ) -> Result<(), RenderPassError> {
@@ -4164,7 +4175,7 @@ impl Global {
             &mut pass.live,
             base,
             ArcRenderCommand::DrawIndirect {
-                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                buffer: pass_try!(base, scope, buffer.get()),
                 offset,
                 count,
                 family: DrawCommandFamily::DrawMeshTasks,
@@ -4180,9 +4191,9 @@ impl Global {
     pub fn render_pass_multi_draw_indirect_count(
         &self,
         pass: &mut RenderPass,
-        buffer_id: id::BufferId,
+        buffer: Fallible<Buffer>,
         offset: BufferAddress,
-        count_buffer_id: id::BufferId,
+        count_buffer: Fallible<Buffer>,
         count_buffer_offset: BufferAddress,
         max_count: u32,
     ) -> Result<(), PassStateError> {
@@ -4194,9 +4205,9 @@ impl Global {
 
         base.commands
             .push(ArcRenderCommand::MultiDrawIndirectCount {
-                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                buffer: pass_try!(base, scope, buffer.get()),
                 offset,
-                count_buffer: pass_try!(base, scope, self.resolve_buffer_id(count_buffer_id)),
+                count_buffer: pass_try!(base, scope, count_buffer.get()),
                 count_buffer_offset,
                 max_count,
                 family: DrawCommandFamily::Draw,
@@ -4208,9 +4219,9 @@ impl Global {
     pub fn render_pass_multi_draw_indexed_indirect_count(
         &self,
         pass: &mut RenderPass,
-        buffer_id: id::BufferId,
+        buffer: Fallible<Buffer>,
         offset: BufferAddress,
-        count_buffer_id: id::BufferId,
+        count_buffer: Fallible<Buffer>,
         count_buffer_offset: BufferAddress,
         max_count: u32,
     ) -> Result<(), PassStateError> {
@@ -4222,9 +4233,9 @@ impl Global {
 
         base.commands
             .push(ArcRenderCommand::MultiDrawIndirectCount {
-                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                buffer: pass_try!(base, scope, buffer.get()),
                 offset,
-                count_buffer: pass_try!(base, scope, self.resolve_buffer_id(count_buffer_id)),
+                count_buffer: pass_try!(base, scope, count_buffer.get()),
                 count_buffer_offset,
                 max_count,
                 family: DrawCommandFamily::DrawIndexed,
@@ -4236,9 +4247,9 @@ impl Global {
     pub fn render_pass_multi_draw_mesh_tasks_indirect_count(
         &self,
         pass: &mut RenderPass,
-        buffer_id: id::BufferId,
+        buffer: Fallible<Buffer>,
         offset: BufferAddress,
-        count_buffer_id: id::BufferId,
+        count_buffer: Fallible<Buffer>,
         count_buffer_offset: BufferAddress,
         max_count: u32,
     ) -> Result<(), RenderPassError> {
@@ -4250,9 +4261,9 @@ impl Global {
 
         base.commands
             .push(ArcRenderCommand::MultiDrawIndirectCount {
-                buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
+                buffer: pass_try!(base, scope, buffer.get()),
                 offset,
-                count_buffer: pass_try!(base, scope, self.resolve_buffer_id(count_buffer_id)),
+                count_buffer: pass_try!(base, scope, count_buffer.get()),
                 count_buffer_offset,
                 max_count,
                 family: DrawCommandFamily::DrawMeshTasks,
@@ -4493,16 +4504,13 @@ impl Global {
     pub fn render_pass_execute_bundles(
         &self,
         pass: &mut RenderPass,
-        render_bundle_ids: &[id::RenderBundleId],
+        render_bundles: &[Fallible<super::RenderBundle>],
     ) -> Result<(), PassStateError> {
         let scope = PassErrorScope::ExecuteBundle;
         let base = pass_base!(pass, scope);
 
-        let hub = &self.hub;
-        let bundles = hub.render_bundles.read();
-
-        for &bundle_id in render_bundle_ids {
-            let bundle = pass_try!(base, scope, bundles.get(bundle_id).get());
+        for bundle in render_bundles {
+            let bundle = pass_try!(base, scope, bundle.clone().get());
 
             super::live::record(
                 &mut pass.live,
@@ -4525,7 +4533,13 @@ impl Global {
         let mut pass = pass
             .try_lock()
             .expect("RenderPasses should not be used concurrently");
-        self.render_pass_execute_bundles(&mut pass, render_bundle_ids)
+        self.render_pass_execute_bundles(
+            &mut pass,
+            &render_bundle_ids
+                .iter()
+                .map(|&id| self.hub.render_bundles.get(id))
+                .collect::<Vec<_>>(),
+        )
     }
 }
 

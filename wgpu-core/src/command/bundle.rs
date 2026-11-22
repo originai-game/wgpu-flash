@@ -175,7 +175,7 @@ pub struct RenderBundleEncoder {
 
     // Resource binding dedupe state.
     #[cfg_attr(feature = "serde", serde(skip))]
-    current_bind_groups: BindGroupStateChange,
+    current_bind_groups: BindGroupStateChange<id::BindGroupId>,
     #[cfg_attr(feature = "serde", serde(skip))]
     current_pipeline: StateChange<id::RenderPipelineId>,
 }

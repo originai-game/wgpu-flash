@@ -142,7 +142,12 @@ impl GPUQueue {
 
     let err = self
       .instance
-      .queue_write_buffer(self.id, buffer.id, buffer_offset, data)
+      .queue_write_buffer(
+        &self.instance.resolve_queue(self.id),
+        self.instance.resolve_buffer(buffer.id),
+        buffer_offset,
+        data,
+      )
       .err();
 
     self.error_handler.push_error(err);
@@ -160,7 +165,7 @@ impl GPUQueue {
     #[webidl] size: GPUExtent3D,
   ) {
     let destination = wgpu_types::TexelCopyTextureInfo {
-      texture: destination.texture.id,
+      texture: &self.instance.resolve_texture(destination.texture.id),
       mip_level: destination.mip_level,
       origin: destination.origin.into(),
       aspect: destination.aspect.into(),
@@ -175,7 +180,7 @@ impl GPUQueue {
     let err = self
       .instance
       .queue_write_texture(
-        self.id,
+        &self.instance.resolve_queue(self.id),
         &destination,
         buf,
         &data_layout,

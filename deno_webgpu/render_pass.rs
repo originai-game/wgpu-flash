@@ -173,7 +173,7 @@ impl GPURenderPassEncoder {
         &mut self.render_pass.borrow_mut(),
         &bundles
           .into_iter()
-          .map(|bundle| bundle.id)
+          .map(|bundle| self.instance.resolve_render_bundle(bundle.id))
           .collect::<Vec<_>>(),
       )
       .err();
@@ -277,7 +277,9 @@ impl GPURenderPassEncoder {
         .render_pass_set_bind_group(
           &mut self.render_pass.borrow_mut(),
           index,
-          bind_group.into_option().map(|bind_group| bind_group.id),
+          bind_group
+            .into_option()
+            .map(|bind_group| self.instance.resolve_bind_group(bind_group.id)),
           offsets,
         )
         .err()
@@ -299,7 +301,9 @@ impl GPURenderPassEncoder {
         .render_pass_set_bind_group(
           &mut self.render_pass.borrow_mut(),
           index,
-          bind_group.into_option().map(|bind_group| bind_group.id),
+          bind_group
+            .into_option()
+            .map(|bind_group| self.instance.resolve_bind_group(bind_group.id)),
           &offsets,
         )
         .err()
@@ -317,7 +321,10 @@ impl GPURenderPassEncoder {
   ) {
     let err = self
       .instance
-      .render_pass_set_pipeline(&mut self.render_pass.borrow_mut(), pipeline.id)
+      .render_pass_set_pipeline(
+        &mut self.render_pass.borrow_mut(),
+        self.instance.resolve_render_pipeline(pipeline.id),
+      )
       .err();
     self.error_handler.push_error(err);
   }
@@ -335,7 +342,7 @@ impl GPURenderPassEncoder {
       .instance
       .render_pass_set_index_buffer(
         &mut self.render_pass.borrow_mut(),
-        buffer.id,
+        self.instance.resolve_buffer(buffer.id),
         index_format.into(),
         offset,
         size.and_then(NonZeroU64::new),
@@ -358,7 +365,9 @@ impl GPURenderPassEncoder {
       .render_pass_set_vertex_buffer(
         &mut self.render_pass.borrow_mut(),
         slot,
-        buffer.into_option().map(|buffer| buffer.id),
+        buffer
+          .into_option()
+          .map(|buffer| self.instance.resolve_buffer(buffer.id)),
         offset,
         size.and_then(NonZeroU64::new),
       )
@@ -423,7 +432,7 @@ impl GPURenderPassEncoder {
       .instance
       .render_pass_draw_indirect(
         &mut self.render_pass.borrow_mut(),
-        indirect_buffer.id,
+        self.instance.resolve_buffer(indirect_buffer.id),
         indirect_offset,
       )
       .err();
@@ -441,7 +450,7 @@ impl GPURenderPassEncoder {
       .instance
       .render_pass_draw_indexed_indirect(
         &mut self.render_pass.borrow_mut(),
-        indirect_buffer.id,
+        self.instance.resolve_buffer(indirect_buffer.id),
         indirect_offset,
       )
       .err();

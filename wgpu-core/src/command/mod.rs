@@ -1946,12 +1946,14 @@ impl<T: Copy + PartialEq> Default for StateChange<T> {
     }
 }
 
+/// The bind group set in each slot, by the key a pass tells them apart with
+/// (an address in passes, an id in bundles).
 #[derive(Debug)]
-struct BindGroupStateChange {
-    last_states: [StateChange<Option<id::BindGroupId>>; hal::MAX_BIND_GROUPS],
+struct BindGroupStateChange<K = usize> {
+    last_states: [StateChange<Option<K>>; hal::MAX_BIND_GROUPS],
 }
 
-impl BindGroupStateChange {
+impl<K: Copy + PartialEq> BindGroupStateChange<K> {
     fn new() -> Self {
         Self {
             last_states: [StateChange::new(); hal::MAX_BIND_GROUPS],
@@ -1960,7 +1962,7 @@ impl BindGroupStateChange {
 
     fn set_and_check_redundant(
         &mut self,
-        bind_group_id: Option<id::BindGroupId>,
+        bind_group_id: Option<K>,
         index: u32,
         dynamic_offsets: &mut Vec<u32>,
         offsets: &[wgt::DynamicOffset],
@@ -1991,7 +1993,7 @@ impl BindGroupStateChange {
     }
 }
 
-impl Default for BindGroupStateChange {
+impl<K: Copy + PartialEq> Default for BindGroupStateChange<K> {
     fn default() -> Self {
         Self::new()
     }

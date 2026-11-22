@@ -130,6 +130,7 @@ impl ContextWgpuCore {
         let queue = CoreQueue {
             context: self.clone(),
             id: queue_id,
+            core: Held(self.clone().0.resolve_queue(queue_id)),
             error_sink,
         };
         Ok((device, queue))
@@ -163,6 +164,7 @@ impl ContextWgpuCore {
         CoreTexture {
             context: self.clone(),
             id,
+            core: Held(self.clone().0.resolve_texture(id)),
             error_sink: Arc::clone(&device.error_sink),
         }
     }
@@ -198,6 +200,7 @@ impl ContextWgpuCore {
         CoreBuffer {
             context: self.clone(),
             id,
+            core: Held(self.clone().0.resolve_buffer(id)),
             error_sink: Arc::clone(&device.error_sink),
         }
     }
@@ -470,11 +473,22 @@ pub struct CoreDevice {
     features: Features,
 }
 
+/// A wgpu-core object a `Core*` wrapper keeps next to its id.
+pub struct Held<T>(T);
+
+impl<T> fmt::Debug for Held<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("..")
+    }
+}
+
 #[derive(Debug)]
 pub struct CoreBuffer {
     pub(crate) context: ContextWgpuCore,
     id: wgc::id::BufferId,
     error_sink: ErrorSink,
+    /// What `id` names, kept so per-command calls skip the registry.
+    core: Held<wgc::resource::Fallible<wgc::resource::Buffer>>,
 }
 
 #[derive(Debug)]
@@ -494,6 +508,8 @@ pub struct CoreBindGroupLayout {
 pub struct CoreBindGroup {
     pub(crate) context: ContextWgpuCore,
     id: wgc::id::BindGroupId,
+    /// What `id` names, kept so per-command calls skip the registry.
+    core: Held<wgc::resource::Fallible<wgc::binding_model::BindGroup>>,
 }
 
 #[derive(Debug)]
@@ -501,6 +517,8 @@ pub struct CoreTexture {
     pub(crate) context: ContextWgpuCore,
     id: wgc::id::TextureId,
     error_sink: ErrorSink,
+    /// What `id` names, kept so per-command calls skip the registry.
+    core: Held<Arc<wgc::resource::Texture>>,
 }
 
 #[derive(Debug)]
@@ -556,6 +574,8 @@ pub struct CoreRenderBundleEncoder {
 pub struct CoreRenderBundle {
     context: ContextWgpuCore,
     id: wgc::id::RenderBundleId,
+    /// What `id` names, kept so per-command calls skip the registry.
+    core: Held<wgc::resource::Fallible<wgc::command::RenderBundle>>,
 }
 
 #[derive(Debug)]
@@ -563,6 +583,8 @@ pub struct CoreQueue {
     pub(crate) context: ContextWgpuCore,
     id: wgc::id::QueueId,
     error_sink: ErrorSink,
+    /// What `id` names, kept so per-command calls skip the registry.
+    core: Held<Arc<wgc::device::queue::Queue>>,
 }
 
 #[derive(Debug)]
@@ -570,6 +592,8 @@ pub struct CoreComputePipeline {
     pub(crate) context: ContextWgpuCore,
     id: wgc::id::ComputePipelineId,
     error_sink: ErrorSink,
+    /// What `id` names, kept so per-command calls skip the registry.
+    core: Held<Arc<wgc::pipeline::ComputePipeline>>,
 }
 
 #[derive(Debug)]
@@ -577,6 +601,8 @@ pub struct CoreRenderPipeline {
     pub(crate) context: ContextWgpuCore,
     id: wgc::id::RenderPipelineId,
     error_sink: ErrorSink,
+    /// What `id` names, kept so per-command calls skip the registry.
+    core: Held<Arc<wgc::pipeline::RenderPipeline>>,
 }
 
 #[derive(Debug)]
@@ -957,6 +983,7 @@ impl dispatch::AdapterInterface for CoreAdapter {
         let queue = CoreQueue {
             context: self.context.clone(),
             id: queue_id,
+            core: Held(self.context.clone().0.resolve_queue(queue_id)),
             error_sink,
         };
         Box::pin(ready(Ok((device.into(), queue.into()))))
@@ -1288,6 +1315,7 @@ impl dispatch::DeviceInterface for CoreDevice {
         CoreBindGroup {
             context: self.context.clone(),
             id,
+            core: Held(self.context.clone().0.resolve_bind_group(id)),
         }
         .into()
     }
@@ -1356,6 +1384,7 @@ impl dispatch::DeviceInterface for CoreDevice {
         CoreRenderPipeline {
             context: self.context.clone(),
             id,
+            core: Held(self.context.clone().0.resolve_render_pipeline(id)),
             error_sink: Arc::clone(&self.error_sink),
         }
         .into()
@@ -1373,6 +1402,7 @@ impl dispatch::DeviceInterface for CoreDevice {
         let pipeline = CoreRenderPipeline {
             context: self.context.clone(),
             id,
+            core: Held(self.context.clone().0.resolve_render_pipeline(id)),
             error_sink: Arc::clone(&self.error_sink),
         };
         let result = match error {
@@ -1488,6 +1518,7 @@ impl dispatch::DeviceInterface for CoreDevice {
         CoreRenderPipeline {
             context: self.context.clone(),
             id,
+            core: Held(self.context.clone().0.resolve_render_pipeline(id)),
             error_sink: Arc::clone(&self.error_sink),
         }
         .into()
@@ -1514,6 +1545,7 @@ impl dispatch::DeviceInterface for CoreDevice {
         CoreComputePipeline {
             context: self.context.clone(),
             id,
+            core: Held(self.context.clone().0.resolve_compute_pipeline(id)),
             error_sink: Arc::clone(&self.error_sink),
         }
         .into()
@@ -1531,6 +1563,7 @@ impl dispatch::DeviceInterface for CoreDevice {
         let pipeline = CoreComputePipeline {
             context: self.context.clone(),
             id,
+            core: Held(self.context.clone().0.resolve_compute_pipeline(id)),
             error_sink: Arc::clone(&self.error_sink),
         };
         let result = match error {
@@ -1600,6 +1633,7 @@ impl dispatch::DeviceInterface for CoreDevice {
         CoreBuffer {
             context: self.context.clone(),
             id,
+            core: Held(self.context.clone().0.resolve_buffer(id)),
             error_sink: Arc::clone(&self.error_sink),
         }
         .into()
@@ -1623,6 +1657,7 @@ impl dispatch::DeviceInterface for CoreDevice {
         CoreTexture {
             context: self.context.clone(),
             id,
+            core: Held(self.context.clone().0.resolve_texture(id)),
             error_sink: Arc::clone(&self.error_sink),
         }
         .into()
@@ -1935,7 +1970,7 @@ impl dispatch::QueueInterface for CoreQueue {
         match self
             .context
             .0
-            .queue_write_buffer(self.id, buffer.id, offset, data)
+            .queue_write_buffer(&self.core.0, buffer.core.0.clone(), offset, data)
         {
             Ok(()) => (),
             Err(err) => {
@@ -2033,9 +2068,15 @@ impl dispatch::QueueInterface for CoreQueue {
         data_layout: crate::TexelCopyBufferLayout,
         size: crate::Extent3d,
     ) {
+        let destination = wgt::TexelCopyTextureInfo {
+            texture: &texture.texture.inner.as_core().core.0,
+            mip_level: texture.mip_level,
+            origin: texture.origin,
+            aspect: texture.aspect,
+        };
         match self.context.0.queue_write_texture(
-            self.id,
-            &map_texture_copy_view(texture),
+            &self.core.0,
+            &destination,
             data,
             &data_layout,
             &size,
@@ -2936,7 +2977,7 @@ impl dispatch::ComputePassInterface for CoreComputePass {
         if let Err(cause) = self
             .context
             .0
-            .compute_pass_set_pipeline(&mut self.pass, pipeline.id)
+            .compute_pass_set_pipeline(&mut self.pass, pipeline.core.0.clone())
         {
             self.context.handle_error(
                 &self.error_sink,
@@ -2953,7 +2994,7 @@ impl dispatch::ComputePassInterface for CoreComputePass {
         bind_group: Option<&dispatch::DispatchBindGroup>,
         offsets: &[crate::DynamicOffset],
     ) {
-        let bg = bind_group.map(|bg| bg.as_core().id);
+        let bg = bind_group.map(|bg| bg.as_core().core.0.clone());
 
         if let Err(cause) =
             self.context
@@ -3102,7 +3143,7 @@ impl dispatch::ComputePassInterface for CoreComputePass {
 
         if let Err(cause) = self.context.0.compute_pass_dispatch_workgroups_indirect(
             &mut self.pass,
-            indirect_buffer.id,
+            indirect_buffer.core.0.clone(),
             indirect_offset,
         ) {
             self.context.handle_error(
@@ -3167,7 +3208,7 @@ impl dispatch::RenderPassInterface for CoreRenderPass {
         if let Err(cause) = self
             .context
             .0
-            .render_pass_set_pipeline(&mut self.pass, pipeline.id)
+            .render_pass_set_pipeline(&mut self.pass, pipeline.core.0.clone())
         {
             self.context.handle_error(
                 &self.error_sink,
@@ -3184,7 +3225,7 @@ impl dispatch::RenderPassInterface for CoreRenderPass {
         bind_group: Option<&dispatch::DispatchBindGroup>,
         offsets: &[crate::DynamicOffset],
     ) {
-        let bg = bind_group.map(|bg| bg.as_core().id);
+        let bg = bind_group.map(|bg| bg.as_core().core.0.clone());
 
         if let Err(cause) =
             self.context
@@ -3211,7 +3252,7 @@ impl dispatch::RenderPassInterface for CoreRenderPass {
 
         if let Err(cause) = self.context.0.render_pass_set_index_buffer(
             &mut self.pass,
-            buffer.id,
+            buffer.core.0.clone(),
             index_format,
             offset,
             size,
@@ -3232,7 +3273,7 @@ impl dispatch::RenderPassInterface for CoreRenderPass {
         offset: crate::BufferAddress,
         size: Option<crate::BufferSize>,
     ) {
-        let buffer = buffer.map(|buffer| buffer.as_core().id);
+        let buffer = buffer.map(|buffer| buffer.as_core().core.0.clone());
 
         if let Err(cause) =
             self.context
@@ -3395,7 +3436,7 @@ impl dispatch::RenderPassInterface for CoreRenderPass {
 
         if let Err(cause) = self.context.0.render_pass_draw_indirect(
             &mut self.pass,
-            indirect_buffer.id,
+            indirect_buffer.core.0.clone(),
             indirect_offset,
         ) {
             self.context.handle_error(
@@ -3416,7 +3457,7 @@ impl dispatch::RenderPassInterface for CoreRenderPass {
 
         if let Err(cause) = self.context.0.render_pass_draw_indexed_indirect(
             &mut self.pass,
-            indirect_buffer.id,
+            indirect_buffer.core.0.clone(),
             indirect_offset,
         ) {
             self.context.handle_error(
@@ -3437,7 +3478,7 @@ impl dispatch::RenderPassInterface for CoreRenderPass {
 
         if let Err(cause) = self.context.0.render_pass_draw_mesh_tasks_indirect(
             &mut self.pass,
-            indirect_buffer.id,
+            indirect_buffer.core.0.clone(),
             indirect_offset,
         ) {
             self.context.handle_error(
@@ -3459,7 +3500,7 @@ impl dispatch::RenderPassInterface for CoreRenderPass {
 
         if let Err(cause) = self.context.0.render_pass_multi_draw_indirect(
             &mut self.pass,
-            indirect_buffer.id,
+            indirect_buffer.core.0.clone(),
             indirect_offset,
             count,
         ) {
@@ -3482,7 +3523,7 @@ impl dispatch::RenderPassInterface for CoreRenderPass {
 
         if let Err(cause) = self.context.0.render_pass_multi_draw_indexed_indirect(
             &mut self.pass,
-            indirect_buffer.id,
+            indirect_buffer.core.0.clone(),
             indirect_offset,
             count,
         ) {
@@ -3505,7 +3546,7 @@ impl dispatch::RenderPassInterface for CoreRenderPass {
 
         if let Err(cause) = self.context.0.render_pass_multi_draw_mesh_tasks_indirect(
             &mut self.pass,
-            indirect_buffer.id,
+            indirect_buffer.core.0.clone(),
             indirect_offset,
             count,
         ) {
@@ -3531,9 +3572,9 @@ impl dispatch::RenderPassInterface for CoreRenderPass {
 
         if let Err(cause) = self.context.0.render_pass_multi_draw_indirect_count(
             &mut self.pass,
-            indirect_buffer.id,
+            indirect_buffer.core.0.clone(),
             indirect_offset,
-            count_buffer.id,
+            count_buffer.core.0.clone(),
             count_buffer_offset,
             max_count,
         ) {
@@ -3562,9 +3603,9 @@ impl dispatch::RenderPassInterface for CoreRenderPass {
             .0
             .render_pass_multi_draw_indexed_indirect_count(
                 &mut self.pass,
-                indirect_buffer.id,
+                indirect_buffer.core.0.clone(),
                 indirect_offset,
-                count_buffer.id,
+                count_buffer.core.0.clone(),
                 count_buffer_offset,
                 max_count,
             )
@@ -3594,9 +3635,9 @@ impl dispatch::RenderPassInterface for CoreRenderPass {
             .0
             .render_pass_multi_draw_mesh_tasks_indirect_count(
                 &mut self.pass,
-                indirect_buffer.id,
+                indirect_buffer.core.0.clone(),
                 indirect_offset,
-                count_buffer.id,
+                count_buffer.core.0.clone(),
                 count_buffer_offset,
                 max_count,
             )
@@ -3739,7 +3780,7 @@ impl dispatch::RenderPassInterface for CoreRenderPass {
         render_bundles: &mut dyn Iterator<Item = &dispatch::DispatchRenderBundle>,
     ) {
         let temp_render_bundles = render_bundles
-            .map(|rb| rb.as_core().id)
+            .map(|rb| rb.as_core().core.0.clone())
             .collect::<SmallVec<[_; 4]>>();
         if let Err(cause) = self
             .context
@@ -3913,6 +3954,7 @@ impl dispatch::RenderBundleEncoderInterface for CoreRenderBundleEncoder {
         CoreRenderBundle {
             context: self.context.clone(),
             id,
+            core: Held(self.context.clone().0.resolve_render_bundle(id)),
         }
         .into()
     }
@@ -3992,6 +4034,7 @@ impl dispatch::SurfaceInterface for CoreSurface {
                     .map(|id| CoreTexture {
                         context: self.context.clone(),
                         id,
+                        core: Held(self.context.clone().0.resolve_texture(id)),
                         error_sink,
                     })
                     .map(Into::into);

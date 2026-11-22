@@ -463,6 +463,15 @@ pub enum Fallible<T: ParentDevice> {
 }
 
 impl<T: ParentDevice> Fallible<T> {
+    /// Tells two resources apart without a registry: the address of what it
+    /// holds, alive for as long as a command buffer uses it.
+    pub(crate) fn key(&self) -> usize {
+        match self {
+            Fallible::Valid(v) => Arc::as_ptr(v).cast::<()>() as usize,
+            Fallible::Invalid(l) => Arc::as_ptr(l).cast::<()>() as usize,
+        }
+    }
+
     pub fn get(self) -> Result<Arc<T>, InvalidResourceError> {
         match self {
             Fallible::Valid(v) => Ok(v),

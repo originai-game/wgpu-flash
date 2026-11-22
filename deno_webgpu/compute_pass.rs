@@ -60,7 +60,7 @@ impl GPUComputePassEncoder {
       .instance
       .compute_pass_set_pipeline(
         &mut self.compute_pass.borrow_mut(),
-        pipeline.id,
+        self.instance.resolve_compute_pipeline(pipeline.id),
       )
       .err();
     self.error_handler.push_error(err);
@@ -97,7 +97,7 @@ impl GPUComputePassEncoder {
       .instance
       .compute_pass_dispatch_workgroups_indirect(
         &mut self.compute_pass.borrow_mut(),
-        indirect_buffer.id,
+        self.instance.resolve_buffer(indirect_buffer.id),
         indirect_offset,
       )
       .err();
@@ -200,7 +200,9 @@ impl GPUComputePassEncoder {
         .compute_pass_set_bind_group(
           &mut self.compute_pass.borrow_mut(),
           index,
-          bind_group.into_option().map(|bind_group| bind_group.id),
+          bind_group
+            .into_option()
+            .map(|bind_group| self.instance.resolve_bind_group(bind_group.id)),
           offsets,
         )
         .err()
@@ -222,7 +224,9 @@ impl GPUComputePassEncoder {
         .compute_pass_set_bind_group(
           &mut self.compute_pass.borrow_mut(),
           index,
-          bind_group.into_option().map(|bind_group| bind_group.id),
+          bind_group
+            .into_option()
+            .map(|bind_group| self.instance.resolve_bind_group(bind_group.id)),
           &offsets,
         )
         .err()

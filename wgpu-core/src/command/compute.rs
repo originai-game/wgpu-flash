@@ -62,7 +62,7 @@ pub struct ComputePass {
 
     // Resource binding dedupe state.
     current_bind_groups: BindGroupStateChange,
-    current_pipeline: StateChange<id::ComputePipelineId>,
+    current_pipeline: StateChange<usize>,
 }
 
 impl_resource_type!(ComputePass);
@@ -1192,7 +1192,7 @@ impl Global {
         &self,
         pass: &mut ComputePass,
         index: u32,
-        bind_group_id: Option<id::BindGroupId>,
+        bind_group: Option<Fallible<crate::binding_model::BindGroup>>,
         offsets: &[DynamicOffset],
     ) -> Result<(), PassStateError> {
         let scope = PassErrorScope::SetBindGroup;
@@ -1203,7 +1203,7 @@ impl Global {
         let base = pass_base!(pass, scope);
 
         if pass.current_bind_groups.set_and_check_redundant(
-            bind_group_id,
+            bind_group.as_ref().map(Fallible::key),
             index,
             &mut base.dynamic_offsets,
             offsets,
@@ -1211,15 +1211,10 @@ impl Global {
             return Ok(());
         }
 
-        let mut bind_group = None;
-        if let Some(bind_group_id) = bind_group_id {
-            let hub = &self.hub;
-            bind_group = Some(pass_try!(
-                base,
-                scope,
-                hub.bind_groups.get(bind_group_id).get(),
-            ));
-        }
+        let bind_group = match bind_group {
+            Some(bind_group) => Some(pass_try!(base, scope, bind_group.get())),
+            None => None,
+        };
 
         base.commands.push(ArcComputeCommand::SetBindGroup {
             index,
@@ -1241,15 +1236,22 @@ impl Global {
         let mut pass = pass
             .try_lock()
             .expect("ComputePasses should not be accessed concurrently");
-        self.compute_pass_set_bind_group(&mut pass, index, bind_group_id, offsets)
+        self.compute_pass_set_bind_group(
+            &mut pass,
+            index,
+            bind_group_id.map(|id| self.hub.bind_groups.get(id)),
+            offsets,
+        )
     }
 
     pub fn compute_pass_set_pipeline(
         &self,
         pass: &mut ComputePass,
-        pipeline_id: id::ComputePipelineId,
+        compute_pipeline: Arc<ComputePipeline>,
     ) -> Result<(), PassStateError> {
-        let redundant = pass.current_pipeline.set_and_check_redundant(pipeline_id);
+        let redundant = pass
+            .current_pipeline
+            .set_and_check_redundant(Arc::as_ptr(&compute_pipeline) as usize);
 
         let scope = PassErrorScope::SetPipelineCompute;
 
@@ -1261,8 +1263,6 @@ impl Global {
             return Ok(());
         }
 
-        let hub = &self.hub;
-        let compute_pipeline = hub.compute_pipelines.get(pipeline_id);
         pass_try!(base, scope, compute_pipeline.check_valid());
 
         base.commands
@@ -1280,7 +1280,7 @@ impl Global {
         let mut pass = pass
             .try_lock()
             .expect("ComputePasses should not be accessed concurrently");
-        self.compute_pass_set_pipeline(&mut pass, pipeline_id)
+        self.compute_pass_set_pipeline(&mut pass, self.hub.compute_pipelines.get(pipeline_id))
     }
 
     pub fn compute_pass_set_immediates(
@@ -1367,14 +1367,13 @@ impl Global {
     pub fn compute_pass_dispatch_workgroups_indirect(
         &self,
         pass: &mut ComputePass,
-        buffer_id: id::BufferId,
+        buffer: Fallible<Buffer>,
         offset: BufferAddress,
     ) -> Result<(), PassStateError> {
-        let hub = &self.hub;
         let scope = PassErrorScope::Dispatch { indirect: true };
         let base = pass_base!(pass, scope);
 
-        let buffer = pass_try!(base, scope, hub.buffers.get(buffer_id).get());
+        let buffer = pass_try!(base, scope, buffer.get());
 
         base.commands
             .push(ArcComputeCommand::DispatchWorkgroupsIndirect { buffer, offset });
@@ -1392,7 +1391,11 @@ impl Global {
         let mut pass = pass
             .try_lock()
             .expect("ComputePasses should not be accessed concurrently");
-        self.compute_pass_dispatch_workgroups_indirect(&mut pass, buffer_id, offset)
+        self.compute_pass_dispatch_workgroups_indirect(
+            &mut pass,
+            self.hub.buffers.get(buffer_id),
+            offset,
+        )
     }
 
     pub fn compute_pass_push_debug_group(

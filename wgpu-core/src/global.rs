@@ -30,6 +30,48 @@ pub struct Global {
     pub instance: Instance,
 }
 
+/// The objects behind ids, for a caller that keeps them instead of looking
+/// its ids up on every call (wgpu's core backend; `Fallible` and `Arc` are
+/// what the per-command calls take).
+impl Global {
+    pub fn resolve_queue(&self, id: crate::id::QueueId) -> Arc<crate::device::queue::Queue> {
+        self.hub.queues.get(id)
+    }
+    pub fn resolve_buffer(
+        &self,
+        id: crate::id::BufferId,
+    ) -> crate::resource::Fallible<crate::resource::Buffer> {
+        self.hub.buffers.get(id)
+    }
+    pub fn resolve_texture(&self, id: crate::id::TextureId) -> Arc<crate::resource::Texture> {
+        self.hub.textures.get(id)
+    }
+    pub fn resolve_bind_group(
+        &self,
+        id: crate::id::BindGroupId,
+    ) -> crate::resource::Fallible<crate::binding_model::BindGroup> {
+        self.hub.bind_groups.get(id)
+    }
+    pub fn resolve_render_pipeline(
+        &self,
+        id: crate::id::RenderPipelineId,
+    ) -> Arc<crate::pipeline::RenderPipeline> {
+        self.hub.render_pipelines.get(id)
+    }
+    pub fn resolve_compute_pipeline(
+        &self,
+        id: crate::id::ComputePipelineId,
+    ) -> Arc<crate::pipeline::ComputePipeline> {
+        self.hub.compute_pipelines.get(id)
+    }
+    pub fn resolve_render_bundle(
+        &self,
+        id: crate::id::RenderBundleId,
+    ) -> crate::resource::Fallible<crate::command::RenderBundle> {
+        self.hub.render_bundles.get(id)
+    }
+}
+
 impl Global {
     pub fn new(
         name: &str,

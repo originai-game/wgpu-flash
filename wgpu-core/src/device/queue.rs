@@ -1756,13 +1756,12 @@ impl Queue {
 impl Global {
     pub fn queue_write_buffer(
         &self,
-        queue_id: QueueId,
-        buffer_id: id::BufferId,
+        queue: &Queue,
+        buffer: Fallible<Buffer>,
         buffer_offset: wgt::BufferAddress,
         data: &[u8],
     ) -> Result<(), QueueWriteError> {
-        let queue = self.hub.queues.get(queue_id);
-        let buffer = self.hub.buffers.get(buffer_id).get()?;
+        let buffer = buffer.get()?;
 
         #[cfg(feature = "trace")]
         if let Some(ref mut trace) = *queue.device.trace.lock() {
@@ -1823,16 +1822,14 @@ impl Global {
 
     pub fn queue_write_texture(
         &self,
-        queue_id: QueueId,
-        destination: &wgt::TexelCopyTextureInfo<id::TextureId>,
+        queue: &Queue,
+        destination: &wgt::TexelCopyTextureInfo<&Arc<Texture>>,
         data: &[u8],
         data_layout: &wgt::TexelCopyBufferLayout,
         size: &wgt::Extent3d,
     ) -> Result<(), QueueWriteError> {
-        let queue = self.hub.queues.get(queue_id);
-        let texture = self.hub.textures.get(destination.texture);
         let destination = wgt::TexelCopyTextureInfo {
-            texture,
+            texture: destination.texture.clone(),
             mip_level: destination.mip_level,
             origin: destination.origin,
             aspect: destination.aspect,
