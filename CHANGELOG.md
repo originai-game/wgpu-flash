@@ -226,6 +226,11 @@ By @alextechcc in [#8014](https://github.com/gfx-rs/wgpu/pull/8014).
 
 - Add `Device::import_external_texture` to bind a `GPUExternalTexture` sampled from an `HTMLVideoElement` or WebCodecs `VideoFrame`, without a copy. By @AdrianEddy in [#9936](https://github.com/gfx-rs/wgpu/pull/9936).
 - The `subgroups` feature (and any other features added in the future) will now be reported by the WebGPU backend, if reported by the underlying WebGPU implementation. By @andyleiserson in [#10265](https://github.com/gfx-rs/wgpu/pull/10265).
+- Support WebGPU compatibility mode. By @fran0220 in [#TBD](https://github.com/gfx-rs/wgpu/pull/TBD).
+  - `RequestAdapterOptions::feature_level` is passed to `requestAdapter` as `featureLevel`, so the browser may return a compatibility-defaulting adapter.
+  - `request_device` always requests `core-features-and-limits` when the adapter supports it, as `wgpu-core` does. A device is thus in compatibility mode exactly when its adapter lacks `Features::CORE_FEATURES_AND_LIMITS`.
+  - On such an adapter, `get_downlevel_capabilities()` no longer claims full compliance: it clears the flags for the restrictions compatibility mode adds, and derives `VERTEX_STORAGE`, `FRAGMENT_STORAGE` and `FRAGMENT_WRITABLE_STORAGE` from the per-stage storage limits. `get_texture_format_features()` drops `bgra8unorm-srgb`, multisampling of integer, `rgba16float` and `r32float` formats, and storage binding of `rg32*` formats.
+  - `TextureDescriptor::texture_binding_view_dimension` is passed to `createTexture`, and `Texture::texture_binding_view_dimension()` returns the dimension the browser provided or inferred.
 
 #### deno_webgpu
 

@@ -951,6 +951,97 @@ fn map_js_sys_limits(limits: &wgt::Limits) -> js_sys::Object<js_sys::Number> {
     object
 }
 
+/// The downlevel capabilities of a device without `core-features-and-limits`, which the
+/// browser validates by WebGPU's compatibility mode rules.
+///
+/// See <https://gpuweb.github.io/gpuweb/#core-features-and-limits> and the `compatmode`
+/// blocks it refers to.
+fn compatibility_downlevel_capabilities(limits: &wgt::Limits) -> crate::DownlevelCapabilities {
+    use wgt::DownlevelFlags as Df;
+    let mut flags = Df::compliant()
+        // Each color target must have the same blend state and write mask.
+        - Df::INDEPENDENT_BLEND
+        // `"cube-array"` views require `core-features-and-limits`.
+        - Df::CUBE_ARRAY_TEXTURES
+        // Views used in bindings must match the texture's `textureBindingViewDimension`
+        // and cover all of its array layers.
+        - Df::ARBITRARY_BINDING_VIEW_DIMENSIONS
+        // No `sample_mask` or `sample_index`, and no `sample` interpolation.
+        - Df::MULTISAMPLED_SHADING
+        // No `linear` interpolation.
+        - Df::LINEAR_INTERPOLATION
+        // `depthBiasClamp` must be 0.
+        - Df::DEPTH_BIAS_CLAMP
+        // `viewFormats` must equal the texture format.
+        - Df::VIEW_FORMATS
+        // Some formats lose multisampling or storage; see `get_texture_format_features`.
+        - Df::WEBGPU_TEXTURE_FORMAT_SUPPORT;
+    // Storage in the vertex and fragment stages is whatever the limits allow; the
+    // compatibility mode defaults allow none in the vertex stage.
+    flags.set(
+        Df::VERTEX_STORAGE,
+        limits.max_storage_buffers_in_vertex_stage > 0,
+    );
+    flags.set(
+        Df::FRAGMENT_STORAGE,
+        limits.max_storage_buffers_in_fragment_stage > 0,
+    );
+    flags.set(
+        Df::FRAGMENT_WRITABLE_STORAGE,
+        limits.max_storage_buffers_in_fragment_stage > 0
+            || limits.max_storage_textures_in_fragment_stage > 0,
+    );
+    crate::DownlevelCapabilities {
+        flags,
+        ..Default::default()
+    }
+}
+
+/// Removes from `features` what a device without `core-features-and-limits` does not
+/// allow for `format` (<https://gpuweb.github.io/gpuweb/#texture-format-caps>).
+fn compatibility_format_features(
+    format: wgt::TextureFormat,
+    mut features: wgt::TextureFormatFeatures,
+) -> wgt::TextureFormatFeatures {
+    use wgt::{TextureFormat as Tf, TextureFormatFeatureFlags as Ff};
+    let multisample = Ff::MULTISAMPLE_X2
+        | Ff::MULTISAMPLE_X4
+        | Ff::MULTISAMPLE_X8
+        | Ff::MULTISAMPLE_X16
+        | Ff::MULTISAMPLE_RESOLVE;
+    let storage = Ff::STORAGE_READ_ONLY | Ff::STORAGE_WRITE_ONLY | Ff::STORAGE_READ_WRITE;
+    match format {
+        // Not available at all.
+        Tf::Bgra8UnormSrgb => {
+            features.allowed_usages = wgt::TextureUsages::empty();
+            features.flags = Ff::empty();
+        }
+        // No multisampling.
+        Tf::R8Uint
+        | Tf::R8Sint
+        | Tf::Rg8Uint
+        | Tf::Rg8Sint
+        | Tf::Rgba8Uint
+        | Tf::Rgba8Sint
+        | Tf::R16Uint
+        | Tf::R16Sint
+        | Tf::Rg16Uint
+        | Tf::Rg16Sint
+        | Tf::Rgba16Uint
+        | Tf::Rgba16Sint
+        | Tf::Rgb10a2Uint
+        | Tf::Rgba16Float
+        | Tf::R32Float => features.flags -= multisample,
+        // No storage binding.
+        Tf::Rg32Uint | Tf::Rg32Sint | Tf::Rg32Float => {
+            features.flags -= storage;
+            features.allowed_usages -= wgt::TextureUsages::STORAGE_BINDING;
+        }
+        _ => {}
+    }
+    features
+}
+
 fn future_request_adapter(
     result: Result<js_sys::JsNullable<webgpu_sys::GpuAdapter>, wasm_bindgen::JsValue>,
     requested_backends: Backends,
@@ -1696,6 +1787,10 @@ impl dispatch::InstanceInterface for ContextWebGpu {
             )));
         }
         let mapped_options = webgpu_sys::GpuRequestAdapterOptions::new();
+        match options.feature_level {
+            wgt::FeatureLevel::Core => {}
+            wgt::FeatureLevel::Compatibility => mapped_options.set_feature_level("compatibility"),
+        }
         let mapped_power_preference = match options.power_preference {
             wgt::PowerPreference::None => None,
             wgt::PowerPreference::LowPower => Some(webgpu_sys::GpuPowerPreference::LowPower),
@@ -1802,8 +1897,14 @@ impl dispatch::AdapterInterface for WebAdapter {
         // Note that `ALLOWED_ON_WEB_BACKEND` may include bits in `FeaturesWGPU` for
         // standards-track features that have not yet been migrated to `FeaturesWebGPU`.
         let blocked_features = wgt::Features::ALLOWED_ON_WEB_BACKEND.complement();
-        let required_features = match desc
-            .required_features
+        // Like `wgpu-core`, give the device `core-features-and-limits` whenever the adapter
+        // has it. A compatibility-defaulting adapter would otherwise create a compatibility
+        // device even on hardware that supports core, and the adapter's downlevel
+        // capabilities would not describe the device.
+        let mut required_features = desc.required_features;
+        required_features |=
+            dispatch::AdapterInterface::features(self) & wgt::Features::CORE_FEATURES_AND_LIMITS;
+        let required_features = match required_features
             .iter()
             .map(|feat| {
                 let name = feat.as_str().unwrap();
@@ -1879,8 +1980,12 @@ impl dispatch::AdapterInterface for WebAdapter {
     }
 
     fn downlevel_capabilities(&self) -> crate::DownlevelCapabilities {
-        // WebGPU is assumed to be fully compliant
-        crate::DownlevelCapabilities::default()
+        let features = dispatch::AdapterInterface::features(self);
+        if features.contains(wgt::Features::CORE_FEATURES_AND_LIMITS) {
+            // A core adapter is fully compliant.
+            return crate::DownlevelCapabilities::default();
+        }
+        compatibility_downlevel_capabilities(&dispatch::AdapterInterface::limits(self))
     }
 
     fn get_info(&self) -> crate::AdapterInfo {
@@ -1894,7 +1999,13 @@ impl dispatch::AdapterInterface for WebAdapter {
         &self,
         format: crate::TextureFormat,
     ) -> crate::TextureFormatFeatures {
-        format.guaranteed_format_features(dispatch::AdapterInterface::features(self))
+        let features = dispatch::AdapterInterface::features(self);
+        let format_features = format.guaranteed_format_features(features);
+        if features.contains(wgt::Features::CORE_FEATURES_AND_LIMITS) {
+            format_features
+        } else {
+            compatibility_format_features(format, format_features)
+        }
     }
 
     fn get_presentation_timestamp(&self) -> crate::PresentationTimestamp {
@@ -2674,6 +2785,9 @@ impl dispatch::DeviceInterface for WebDevice {
             })
             .collect::<Vec<js_sys::JsString>>();
         mapped_desc.set_view_formats(&mapped_view_formats);
+        if let Some(dimension) = desc.texture_binding_view_dimension {
+            mapped_desc.set_texture_binding_view_dimension(map_texture_view_dimension(dimension));
+        }
 
         let texture = self.inner.create_texture(&mapped_desc).unwrap();
         WebTexture {
@@ -3284,7 +3398,18 @@ impl dispatch::TextureInterface for WebTexture {
     }
 
     fn texture_binding_view_dimension(&self) -> Option<crate::TextureViewDimension> {
-        None
+        // The browser sets it (provided or inferred) only on devices without
+        // `core-features-and-limits`, and leaves it `undefined` otherwise.
+        let dimension = self.inner.texture_binding_view_dimension().as_string()?;
+        Some(match dimension.as_str() {
+            "1d" => wgt::TextureViewDimension::D1,
+            "2d" => wgt::TextureViewDimension::D2,
+            "2d-array" => wgt::TextureViewDimension::D2Array,
+            "cube" => wgt::TextureViewDimension::Cube,
+            "cube-array" => wgt::TextureViewDimension::CubeArray,
+            "3d" => wgt::TextureViewDimension::D3,
+            _ => return None,
+        })
     }
 }
 impl Drop for WebTexture {
