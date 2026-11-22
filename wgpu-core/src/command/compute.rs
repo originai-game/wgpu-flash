@@ -36,7 +36,7 @@ use crate::{
         self, Buffer, DestroyedResourceError, Fallible, InvalidResourceError, Labeled,
         MissingBufferUsageError, ParentDevice, RawResourceAccess, TextureView, Trackable,
     },
-    track::{ResourceUsageCompatibilityError, TextureViewBindGroupState, Tracker},
+    track::{ResourceUsageCompatibilityError, TextureViewBindGroupState},
     Label,
 };
 
@@ -274,8 +274,6 @@ struct State<'scope, 'snatch_guard, 'cmd_enc> {
     /// A bitmask, tracking which 4-byte slots have been written via `set_immediates`.
     /// Checked against the pipeline's required slots before each dispatch.
     immediate_slots_set: naga::valid::ImmediateSlots,
-
-    intermediate_trackers: Tracker,
 }
 
 impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
@@ -362,12 +360,16 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
         // add and then remove usage from a single usage scope.
 
         for bind_group in self.pass.binder.list_active() {
-            self.intermediate_trackers
+            self.pass
+                .base
+                .tracker
                 .set_and_remove_from_usage_scope_sparse(&mut self.pass.scope, &bind_group.used);
         }
 
         if track_indirect_buffer {
-            self.intermediate_trackers
+            self.pass
+                .base
+                .tracker
                 .buffers
                 .set_and_remove_from_usage_scope_sparse(
                     &mut self.pass.scope.buffers,
@@ -384,7 +386,7 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
 
         CommandEncoder::drain_barriers(
             self.pass.base.raw_encoder,
-            &mut self.intermediate_trackers,
+            self.pass.base.tracker,
             self.pass.base.snatch_guard,
         );
         Ok(())
@@ -420,7 +422,9 @@ fn transition_resources(
     }
 
     state
-        .intermediate_trackers
+        .pass
+        .base
+        .tracker
         .buffers
         .set_and_remove_from_usage_scope_sparse(&mut state.pass.scope.buffers, buffer_ids);
 
@@ -442,14 +446,16 @@ fn transition_resources(
     }
 
     state
-        .intermediate_trackers
+        .pass
+        .base
+        .tracker
         .textures
         .set_and_remove_from_usage_scope_sparse(&mut state.pass.scope.textures, &textures);
 
     // Record any needed barriers based on tracker data
     CommandEncoder::drain_barriers(
         state.pass.base.raw_encoder,
-        &mut state.intermediate_trackers,
+        state.pass.base.tracker,
         state.pass.base.snatch_guard,
     );
     Ok(())
@@ -663,17 +669,48 @@ pub(super) fn encode_compute_pass(
 
     let device = parent_state.device;
 
-    // We automatically keep extending command buffers over time, and because
-    // we want to insert a command buffer _before_ what we're about to record,
-    // we need to make sure to close the previous one.
-    parent_state
-        .raw_encoder
-        .close_if_open()
-        .map_pass_err(pass_scope)?;
+    // The pass is recorded into the encoder's open command buffer: barriers
+    // go in before each dispatch, against the encoder's own tracker, so
+    // nothing has to be inserted ahead of the pass afterwards.
     let raw_encoder = parent_state
         .raw_encoder
-        .open_pass(base.label.as_deref())
+        .open_if_closed()
         .map_pass_err(pass_scope)?;
+
+    // Discarded textures the pass's bind groups read are cleared before the
+    // pass begins, since a clear cannot be recorded inside it.
+    let mut pending_discard_init_fixups = SurfacesInDiscardState::new();
+    for command in base.commands.iter() {
+        if let ArcComputeCommand::SetBindGroup {
+            bind_group: Some(bind_group),
+            ..
+        } = command
+        {
+            for action in bind_group.texture_init_actions.iter() {
+                pending_discard_init_fixups.extend(
+                    parent_state
+                        .texture_memory_actions
+                        .register_init_action(action),
+                );
+            }
+        }
+    }
+    let indices = &device.tracker_indices;
+    parent_state
+        .tracker
+        .buffers
+        .set_size(indices.buffers.size());
+    parent_state
+        .tracker
+        .textures
+        .set_size(indices.textures.size());
+    fixup_discarded_surfaces(
+        pending_discard_init_fixups.into_iter(),
+        raw_encoder,
+        &mut parent_state.tracker.textures,
+        device,
+        parent_state.snatch_guard,
+    );
 
     let mut debug_scope_depth = 0;
 
@@ -698,7 +735,6 @@ pub(super) fn encode_compute_pass(
             binder: Binder::new(),
             temp_offsets: Vec::new(),
             dynamic_offset_count: 0,
-            pending_discard_init_fixups: SurfacesInDiscardState::new(),
             scope: device.new_usage_scope(),
             string_offset: 0,
         },
@@ -707,26 +743,7 @@ pub(super) fn encode_compute_pass(
         immediates: Vec::new(),
 
         immediate_slots_set: Default::default(),
-
-        intermediate_trackers: Tracker::new(
-            device.ordered_buffer_usages,
-            device.ordered_texture_usages,
-        ),
     };
-
-    let indices = &device.tracker_indices;
-    state
-        .pass
-        .base
-        .tracker
-        .buffers
-        .set_size(indices.buffers.size());
-    state
-        .pass
-        .base
-        .tracker
-        .textures
-        .set_size(indices.textures.size());
 
     let timestamp_writes: Option<hal::PassTimestampWrites<'_, dyn hal::DynQuerySet>> =
         if let Some(tw) = timestamp_writes.take() {
@@ -915,47 +932,6 @@ pub(super) fn encode_compute_pass(
         state.pass.base.raw_encoder.end_compute_pass();
     }
 
-    let State {
-        pass: pass::PassState {
-            pending_discard_init_fixups,
-            ..
-        },
-        intermediate_trackers,
-        ..
-    } = state;
-
-    // Stop the current command encoder.
-    parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
-
-    // Create a new command encoder, which we will insert _before_ the body of the compute pass.
-    //
-    // Use that buffer to insert barriers and clear discarded images.
-    let transit = parent_state
-        .raw_encoder
-        .open_pass(hal_label(
-            Some("(wgpu internal) Pre Pass"),
-            device.instance_flags,
-        ))
-        .map_pass_err(pass_scope)?;
-    fixup_discarded_surfaces(
-        pending_discard_init_fixups.into_iter(),
-        transit,
-        &mut parent_state.tracker.textures,
-        device,
-        parent_state.snatch_guard,
-    );
-    CommandEncoder::insert_barriers_from_tracker(
-        transit,
-        parent_state.tracker,
-        &intermediate_trackers,
-        parent_state.snatch_guard,
-    );
-    // Close the command encoder, and swap it with the previous.
-    parent_state
-        .raw_encoder
-        .close_and_swap()
-        .map_pass_err(pass_scope)?;
-
     Ok(())
 }
 
@@ -1124,7 +1100,9 @@ fn dispatch_workgroups_indirect(
         }
 
         let src_transition = state
-            .intermediate_trackers
+            .pass
+            .base
+            .tracker
             .buffers
             .set_single(&buffer, wgt::BufferUses::STORAGE_READ_ONLY);
         let src_barrier = src_transition

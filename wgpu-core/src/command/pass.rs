@@ -2,10 +2,7 @@
 
 use crate::binding_model::{BindError, BindGroup, ImmediateUploadError};
 use crate::command::encoder::EncodingState;
-use crate::command::{
-    bind::Binder, memory_init::SurfacesInDiscardState, query::QueryResetMap, DebugGroupError,
-    QueryUseError,
-};
+use crate::command::{bind::Binder, query::QueryResetMap, DebugGroupError, QueryUseError};
 use crate::device::{Device, DeviceError, MissingFeatures};
 use crate::pipeline::LateSizedBufferGroup;
 use crate::resource::{DestroyedResourceError, Labeled, ParentDevice, QuerySet};
@@ -43,10 +40,6 @@ impl WebGpuError for InvalidValuesOffset {
 
 pub(crate) struct PassState<'scope, 'snatch_guard, 'cmd_enc> {
     pub(crate) base: EncodingState<'snatch_guard, 'cmd_enc>,
-
-    /// Immediate texture inits required because of prior discards. Need to
-    /// be inserted before texture reads.
-    pub(crate) pending_discard_init_fixups: SurfacesInDiscardState,
 
     pub(crate) scope: UsageScope<'scope>,
 
@@ -156,14 +149,6 @@ pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), Destroy
                     .check_action(action)
             }),
         );
-        for action in bind_group.texture_init_actions.iter() {
-            state.pending_discard_init_fixups.extend(
-                state
-                    .base
-                    .texture_memory_actions
-                    .register_init_action(action),
-            );
-        }
 
         let used_resource = bind_group
             .used

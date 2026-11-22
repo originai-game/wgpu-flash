@@ -381,40 +381,6 @@ impl BufferTracker {
         self.temp.pop()
     }
 
-    /// Sets the given state for all buffers in the given tracker.
-    ///
-    /// If a transition is needed to get the buffers into the needed state,
-    /// those transitions are stored within the tracker. A subsequent
-    /// call to [`Self::drain_transitions`] is needed to get those transitions.
-    ///
-    /// If the ID is higher than the length of internal vectors,
-    /// the vectors will be extended. A call to set_size is not needed.
-    pub fn set_from_tracker(&mut self, tracker: &Self) {
-        let incoming_size = tracker.start.len();
-        if incoming_size > self.start.len() {
-            self.set_size(incoming_size);
-        }
-
-        for index in tracker.metadata.owned_indices() {
-            self.tracker_assert_in_bounds(index);
-            tracker.tracker_assert_in_bounds(index);
-            unsafe {
-                self.insert_or_barrier_update(
-                    index,
-                    BufferStateProvider::Indirect {
-                        state: &tracker.start,
-                    },
-                    Some(BufferStateProvider::Indirect {
-                        state: &tracker.end,
-                    }),
-                    ResourceMetadataProvider::Indirect {
-                        metadata: &tracker.metadata,
-                    },
-                )
-            }
-        }
-    }
-
     /// Sets the given state for all buffers in the given UsageScope.
     ///
     /// If a transition is needed to get the buffers into the needed state,

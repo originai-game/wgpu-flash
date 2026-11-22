@@ -90,18 +90,18 @@ impl QueryResetMap {
     }
 
     pub fn reset_queries(
-        &mut self,
+        &self,
         raw_encoder: &mut dyn hal::DynCommandEncoder,
         snatch_guard: &SnatchGuard<'_>,
     ) -> Result<(), DestroyedResourceError> {
-        for (_, (state, query_set)) in self.map.drain() {
+        for (state, query_set) in self.map.values() {
             debug_assert_eq!(state.len(), query_set.desc.count as usize);
 
             // Need to find all "runs" of values which need resets. If the state vector is:
             // [false, true, true, false, true], we want to reset [1..3, 4..5]. This minimizes
             // the amount of resets needed.
             let mut run_start: Option<u32> = None;
-            for (idx, value) in state.into_iter().chain(iter::once(false)).enumerate() {
+            for (idx, value) in state.iter().copied().chain(iter::once(false)).enumerate() {
                 match (run_start, value) {
                     // We're inside of a run, do nothing
                     (Some(..), true) => {}

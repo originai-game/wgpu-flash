@@ -535,47 +535,6 @@ impl TextureTracker {
         self.temp.drain(..)
     }
 
-    /// Sets the given state for all texture in the given tracker.
-    ///
-    /// If a transition is needed to get the texture into the needed state,
-    /// those transitions are stored within the tracker. A subsequent
-    /// call to [`Self::drain_transitions`] is needed to get those transitions.
-    ///
-    /// If the ID is higher than the length of internal vectors,
-    /// the vectors will be extended. A call to set_size is not needed.
-    pub fn set_from_tracker(&mut self, tracker: &Self) {
-        let incoming_size = tracker.start_set.size();
-        if incoming_size > self.start_set.size() {
-            self.set_size(incoming_size);
-        }
-
-        for index in tracker.metadata.owned_indices() {
-            self.tracker_assert_in_bounds(index);
-            tracker.tracker_assert_in_bounds(index);
-            unsafe {
-                let texture_selector = &tracker.metadata.get_resource_unchecked(index).full_range;
-                insert_or_barrier_update(
-                    texture_selector,
-                    Some(&mut self.start_set),
-                    &mut self.end_set,
-                    &mut self.metadata,
-                    index,
-                    TextureStateProvider::TextureSet {
-                        set: &tracker.start_set,
-                    },
-                    Some(TextureStateProvider::TextureSet {
-                        set: &tracker.end_set,
-                    }),
-                    ResourceMetadataProvider::Indirect {
-                        metadata: &tracker.metadata,
-                    },
-                    &mut self.temp,
-                    self.ordered_uses_mask,
-                );
-            }
-        }
-    }
-
     /// Sets the given state for all textures in the given UsageScope.
     ///
     /// If a transition is needed to get the textures into the needed state,

@@ -1054,20 +1054,6 @@ impl CommandEncoder {
         })
     }
 
-    pub(crate) fn insert_barriers_from_tracker(
-        raw: &mut dyn hal::DynCommandEncoder,
-        base: &mut Tracker,
-        head: &Tracker,
-        snatch_guard: &SnatchGuard,
-    ) {
-        profiling::scope!("insert_barriers");
-
-        base.buffers.set_from_tracker(&head.buffers);
-        base.textures.set_from_tracker(&head.textures);
-
-        Self::drain_barriers(raw, base, snatch_guard);
-    }
-
     pub(crate) fn insert_barriers_from_scope(
         raw: &mut dyn hal::DynCommandEncoder,
         base: &mut Tracker,
