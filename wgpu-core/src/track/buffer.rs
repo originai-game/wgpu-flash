@@ -10,7 +10,7 @@
 
 use alloc::{
     sync::{Arc, Weak},
-    vec::Vec,
+    vec::{Drain, Vec},
 };
 
 use hal::BufferBarrier;
@@ -191,6 +191,12 @@ impl BufferTracker {
 
     pub fn used_resources(&self) -> impl Iterator<Item = &Arc<Buffer>> + '_ {
         self.used.iter()
+    }
+
+    pub fn drain_resources(&mut self) -> Drain<'_, Arc<Buffer>> {
+        debug_assert!(self.out.is_empty() && self.temp.is_empty());
+        self.seen.fill(0);
+        self.used.drain(..)
     }
 
     fn note(&mut self, buffer: &Arc<Buffer>) {

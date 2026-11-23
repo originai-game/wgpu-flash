@@ -213,6 +213,12 @@ impl TextureTracker {
         self.used.iter()
     }
 
+    pub fn drain_resources(&mut self) -> Drain<'_, Arc<Texture>> {
+        debug_assert!(self.out.is_empty() && self.temp.is_empty());
+        self.seen.fill(0);
+        self.used.drain(..)
+    }
+
     fn note(&mut self, texture: &Arc<Texture>) {
         let i = texture.tracker_index().as_usize();
         if self.seen.len() <= i / 64 {

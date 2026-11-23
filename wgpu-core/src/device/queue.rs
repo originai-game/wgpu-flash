@@ -247,6 +247,23 @@ impl Drop for Queue {
 
         assert!(queue_empty);
 
+        // No submission can consume the remaining writes. Break their
+        // Device -> resource -> Device cycle, including without a submit.
+        let writes = {
+            let mut trackers = self.device.trackers.lock();
+            (
+                mem::replace(
+                    &mut trackers.buffers.writes,
+                    track::BufferTracker::new(self.device.ordered_buffer_usages),
+                ),
+                mem::replace(
+                    &mut trackers.textures.writes,
+                    track::TextureTracker::new(self.device.ordered_texture_usages),
+                ),
+            )
+        };
+        drop(writes);
+
         let closures = crate::device::UserClosures {
             mappings: mapping_closures,
             blas_compact_ready: blas_compact_ready_closures,
@@ -401,14 +418,28 @@ impl PendingWrites {
     /// buffer, which runs ahead of everything submitted with it.
     fn settle(&mut self, device: &Device, snatch_guard: &SnatchGuard) {
         let mut trackers = device.trackers.lock();
-        if trackers.buffers.is_home() && trackers.textures.is_home() {
-            return;
+        if !trackers.buffers.is_home() || !trackers.textures.is_home() {
+            let encoder = self.activate();
+            trackers.buffers.home_all();
+            trackers.textures.home_all();
+            trackers.buffers.flush(encoder, snatch_guard);
+            trackers.textures.flush(encoder, snatch_guard);
         }
-        let encoder = self.activate();
-        trackers.buffers.home_all();
-        trackers.textures.home_all();
-        trackers.buffers.flush(encoder, snatch_guard);
-        trackers.textures.flush(encoder, snatch_guard);
+        // The submission, not Device, owns these until its writes complete.
+        self.dst_buffers.extend(
+            trackers
+                .buffers
+                .writes
+                .drain_resources()
+                .map(|b| (b.tracker_index(), b)),
+        );
+        self.dst_textures.extend(
+            trackers
+                .textures
+                .writes
+                .drain_resources()
+                .map(|t| (t.tracker_index(), t)),
+        );
     }
 
     fn pre_submit(
@@ -2027,4 +2058,104 @@ fn validate_command_buffer(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "noop"))]
+mod tests {
+    use alloc::{sync::Arc, vec::Vec};
+
+    #[test]
+    fn pending_write_resources_and_devices_are_released() {
+        let mut desc = wgt::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgt::Backends::NOOP;
+        desc.backend_options.noop.enable = true;
+        let global = crate::global::Global::new("write lifetimes", desc, None);
+        let adapter = global
+            .request_adapter(&Default::default(), wgt::Backends::NOOP, None)
+            .unwrap();
+        for submitted in [false, true] {
+            for device_first in [false, true] {
+                let (device, queue) = global
+                    .adapter_request_device(adapter, &Default::default(), None, None)
+                    .unwrap();
+                let device_weak = Arc::downgrade(&global.hub.devices.get(device));
+                let (buffer, error) = global.device_create_buffer(
+                    device,
+                    &wgt::BufferDescriptor {
+                        label: None,
+                        size: 256,
+                        usage: wgt::BufferUsages::COPY_DST | wgt::BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    },
+                    None,
+                );
+                assert!(error.is_none(), "{error:?}");
+                let buffer_weak = Arc::downgrade(&global.resolve_buffer(buffer).get().unwrap());
+                global
+                    .queue_write_buffer(
+                        &global.resolve_queue(queue),
+                        global.resolve_buffer(buffer),
+                        0,
+                        &[7; 256],
+                    )
+                    .unwrap();
+                let (texture, error) = global.device_create_texture(
+                    device,
+                    &wgt::TextureDescriptor {
+                        label: None,
+                        size: wgt::Extent3d {
+                            width: 4,
+                            height: 4,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgt::TextureDimension::D2,
+                        format: wgt::TextureFormat::Rgba8Unorm,
+                        usage: wgt::TextureUsages::COPY_DST | wgt::TextureUsages::TEXTURE_BINDING,
+                        view_formats: Vec::new(),
+                        texture_binding_view_dimension: None,
+                    },
+                    None,
+                );
+                assert!(error.is_none(), "{error:?}");
+                let texture_weak = Arc::downgrade(&global.resolve_texture(texture));
+                if submitted {
+                    global.queue_submit(queue, &[]).unwrap();
+                    global
+                        .device_poll(device, wgt::PollType::wait_indefinitely())
+                        .unwrap();
+                }
+                global.buffer_drop(buffer);
+                global.texture_drop(texture);
+                if submitted {
+                    assert!(buffer_weak.upgrade().is_none(), "completed buffer retained");
+                    assert!(
+                        texture_weak.upgrade().is_none(),
+                        "completed texture retained"
+                    );
+                }
+                if device_first {
+                    global.device_drop(device);
+                    global.queue_drop(queue);
+                } else {
+                    global.queue_drop(queue);
+                    global.device_drop(device);
+                }
+                assert!(
+                    buffer_weak.upgrade().is_none(),
+                    "unsubmitted buffer retained"
+                );
+                assert!(
+                    texture_weak.upgrade().is_none(),
+                    "unsubmitted texture retained"
+                );
+                assert!(
+                    device_weak.upgrade().is_none(),
+                    "device retained after teardown"
+                );
+            }
+        }
+        global.adapter_drop(adapter);
+    }
 }
