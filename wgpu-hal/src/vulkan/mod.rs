@@ -461,6 +461,9 @@ bitflags::bitflags!(
         /// As such, we need to make sure all calls to vkCmdFillBuffer are aligned to 16 bytes
         /// if they cover a range of 4096 bytes or more.
         const FORCE_FILL_BUFFER_WITH_SIZE_GREATER_4096_ALIGNED_OFFSET_16 = 0x4;
+        /// NVIDIA Linux 620.70.06 loses depth writes at suballocation offsets
+        /// that satisfy the reported image alignment but are not 64 KiB aligned.
+        const ALIGN_DEPTH_IMAGES_64K = 0x8;
     }
 );
 

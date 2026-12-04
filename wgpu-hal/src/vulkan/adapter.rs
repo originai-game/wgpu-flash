@@ -2309,6 +2309,11 @@ impl super::Instance {
                 super::Workarounds::FORCE_FILL_BUFFER_WITH_SIZE_GREATER_4096_ALIGNED_OFFSET_16,
                 phd_capabilities.properties.vendor_id == db::nvidia::VENDOR,
             );
+            workarounds.set(
+                super::Workarounds::ALIGN_DEPTH_IMAGES_64K,
+                cfg!(target_os = "linux")
+                    && phd_capabilities.is_driver(vk::DriverId::NVIDIA_PROPRIETARY),
+            );
         };
 
         if let Some(driver) = phd_capabilities.driver {

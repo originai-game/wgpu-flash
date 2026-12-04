@@ -48,6 +48,10 @@ Bottom level categories:
 
 - Release pending-write resources after their submission completes and when an unsubmitted queue is dropped. The device's write trackers no longer retain buffers, textures and their device indefinitely when renderers are recreated.
 
+#### Vulkan
+
+- Align depth textures to 64 KiB on NVIDIA's proprietary Linux driver so depth writes survive suballocation.
+
 ### Added/New Features
 
 #### General

@@ -1178,7 +1178,15 @@ impl crate::Device for super::Device {
         &self,
         desc: &crate::TextureDescriptor,
     ) -> Result<super::Texture, crate::DeviceError> {
-        let image = self.create_image_without_memory(desc, None)?;
+        let mut image = self.create_image_without_memory(desc, None)?;
+        if desc.format.has_depth_aspect()
+            && self
+                .shared
+                .workarounds
+                .contains(super::Workarounds::ALIGN_DEPTH_IMAGES_64K)
+        {
+            image.requirements.alignment = image.requirements.alignment.max(64 * 1024);
+        }
 
         self.error_if_would_oom_on_resource_allocation(
             gpu_allocator::MemoryLocation::GpuOnly,
